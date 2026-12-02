@@ -266,6 +266,10 @@ Options at the bottom of the Settings window:
   although no pixel is different (for example after the overlay itself was presented). Such updates are
   compared on the GPU and ignored, so a still desktop costs no GPU time and is no longer treated as
   "moving". `SkipUnchanged=0` in the `[Performance]` section of the INI file turns this off.
+- **Only tiles that really changed count** (since 1.2.6): some systems report the whole screen as changed
+  when only a few pixels did (a blinking caret, a small animation). Such updates are narrowed down on the GPU
+  to the 64×64 tiles whose pixels differ, so the rest of the screen stays corrected instead of being shown
+  uncorrected as "moving".
 - **Fully opaque overlay** (default on): lets Windows show the overlay pixel for pixel. Turn it off
   if an application stops updating underneath or the screen flickers.
 

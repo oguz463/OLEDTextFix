@@ -165,11 +165,41 @@ static void TestGate() {
     }
 }
 
+
+struct TRect { long left, top, right, bottom; };
+static void TestRefine() {
+    const int tile = 64, tw = 4, th = 3;  // 250 x 150 screen: last column/row tiles are partial
+    std::vector<unsigned char> ch(tw * th, 0);
+    std::vector<TRect> full{{0, 0, 250, 150}};
+    CHECK(RefineRects(full, ch, tw, th, tile, 250, 150).empty());  // nothing changed
+    ch[1 * tw + 1] = ch[1 * tw + 2] = 1;                            // a run of two tiles in row 1
+    auto r = RefineRects(full, ch, tw, th, tile, 250, 150);
+    CHECK(r.size() == 1 && r[0].left == 64 && r[0].top == 64 && r[0].right == 192 && r[0].bottom == 128);
+    ch.assign(tw * th, 0);
+    ch[2 * tw + 3] = 1;                                             // partial corner tile is clipped to the screen
+    r = RefineRects(full, ch, tw, th, tile, 250, 150);
+    CHECK(r.size() == 1 && r[0].left == 192 && r[0].top == 128 && r[0].right == 250 && r[0].bottom == 150);
+    // the result never leaves the reported rects (outside them the new capture was not copied)
+    std::vector<TRect> two{{10, 10, 70, 70}, {100, 0, 120, 20}};
+    ch.assign(tw * th, 1);
+    r = RefineRects(two, ch, tw, th, tile, 250, 150);
+    long area = 0;
+    for (auto& q : r) {
+        bool inside = false;
+        for (auto& o : two) inside |= q.left >= o.left && q.top >= o.top && q.right <= o.right && q.bottom <= o.bottom;
+        CHECK(inside);
+        area += (q.right - q.left) * (q.bottom - q.top);
+    }
+    CHECK(area == 60 * 60 + 20 * 20);
+    CHECK(RefineRects(two, std::vector<unsigned char>(2, 1), tw, th, tile, 250, 150).size() == 2);  // bad mask: unchanged
+}
+
 int main() {
     TestKernels();
     TestVersions();
     TestWoledNames();
     TestGate();
+    TestRefine();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -607,6 +607,19 @@ float4 PSDiff(float4 pos : SV_Position) : SV_Target {
     return float4(1, 1, 1, 1);
 }
 
+// Reduces the PSDiff output to one value per 64x64 tile (the motion tile size), so that a desktop update reported
+// as "the whole screen" only counts for the tiles whose pixels really changed.
+Texture2D<float> diffMask : register(t4);
+float4 PSTile(float4 pos : SV_Position) : SV_Target {
+    int2 base = int2(pos.xy) * 64;
+    [loop] for (int y = 0; y < 64; y++) {
+        [loop] for (int x = 0; x < 64; x++) {
+            if (diffMask.Load(int3(base + int2(x, y), 0)) > 0.5) return float4(1, 1, 1, 1);
+        }
+    }
+    return float4(0, 0, 0, 0);
+}
+
 // Optional first pass (WOLED, experimental): removes the colour ClearType adds to grey/white/black text so that
 // the channel shifts of PSMain act on a (nearly) greyscale-antialiased image. A pixel is only touched when all
 // three gates agree it is ClearType text: the colour cancels along the row, the window has text-like luma
@@ -786,6 +799,14 @@ struct Renderer {
     Com<ID3D11RasterizerState> rsScissor;
     Com<ID3D11Query> qDiff;
     bool diffFailed = false;
+    // per-tile refinement of the change detector (see PSTile); optional
+    Com<ID3D11PixelShader> psTile;
+    Com<ID3D11ShaderResourceView> cmpMaskSrv;
+    Com<ID3D11Texture2D> tileRt, tileStage;
+    Com<ID3D11RenderTargetView> tileRtv;
+    bool tileFailed = false;
+    std::vector<unsigned char> tileChanged;
+    int dRefined = 0;        // diagnostics: large updates narrowed down to the tiles that really changed
     int dSame = 0;           // diagnostics: desktop updates whose pixels were identical
     UINT w = 0, h = 0;
     bool haveFrame = false;
@@ -859,6 +880,11 @@ struct Renderer {
         ctFailed = false;
         cmpRtv.reset();
         cmpSrv.reset();
+        cmpMaskSrv.reset();
+        tileRtv.reset();
+        tileRt.reset();
+        tileStage.reset();
+        tileFailed = false;
         cmpTex.reset();
         cmpRt.reset();
         diffFailed = false;
@@ -881,6 +907,7 @@ struct Renderer {
         cbCt.reset();
         psCt.reset();
         psDiff.reset();
+        psTile.reset();
         rsScissor.reset();
         qDiff.reset();
         ps.reset();
@@ -928,6 +955,12 @@ struct Renderer {
             ;
         else
             psDiff.reset();
+        Com<ID3DBlob> tlb;
+        if (psDiff && compile(kShader, sizeof(kShader) - 1, "PSTile", "ps_5_0", tlb) &&
+            SUCCEEDED(dev->CreatePixelShader(tlb->GetBufferPointer(), tlb->GetBufferSize(), nullptr, psTile.put())))
+            ;
+        else
+            psTile.reset();
         return true;
     }
 
@@ -1318,10 +1351,11 @@ struct Renderer {
                   SUCCEEDED(dev->CreateShaderResourceView(cmpTex.get(), &sd, cmpSrv.put()));
         if (ok) {
             td.Format = DXGI_FORMAT_R8_UNORM;
-            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, cmpRt.put())) &&
                  SUCCEEDED(dev->CreateRenderTargetView(cmpRt.get(), nullptr, cmpRtv.put()));
         }
+        if (ok) EnsureTiles(td);
         if (!ok) {
             cmpRtv.reset(); cmpSrv.reset(); cmpTex.reset(); cmpRt.reset();
             diffFailed = true;
@@ -1329,6 +1363,48 @@ struct Renderer {
             return false;
         }
         return true;
+    }
+
+    // Resources of the per-tile refinement. Failure only disables the refinement (the old whole-update behaviour).
+    void EnsureTiles(D3D11_TEXTURE2D_DESC td) {
+        if (!psTile || !tw || !th) { tileFailed = true; return; }
+        bool ok = SUCCEEDED(dev->CreateShaderResourceView(cmpRt.get(), nullptr, cmpMaskSrv.put()));
+        td.Width = (UINT)tw;
+        td.Height = (UINT)th;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tileRt.put())) &&
+             SUCCEEDED(dev->CreateRenderTargetView(tileRt.get(), nullptr, tileRtv.put()));
+        td.BindFlags = 0;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tileStage.put()));
+        if (!ok) {
+            cmpMaskSrv.reset(); tileRtv.reset(); tileRt.reset(); tileStage.reset();
+            tileFailed = true;
+            Log("Change detector: per-tile refinement unavailable");
+        }
+    }
+
+    // Reads back which tiles changed (written by the PSTile pass in RectsDiffer) and narrows `rects` to them.
+    // Waits at most ~4 ms in total for the GPU; on any problem the rects are left as reported.
+    void RefineFromTiles(LONGLONG t0, LONGLONG freq) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        HRESULT hr;
+        while ((hr = ctx->Map(tileStage.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING) {
+            LARGE_INTEGER t;
+            QueryPerformanceCounter(&t);
+            if ((t.QuadPart - t0) * 1000 > freq * 4) return;
+            YieldProcessor();
+        }
+        if (FAILED(hr)) return;
+        tileChanged.assign((size_t)tw * th, 0);
+        for (int y = 0; y < th; y++) memcpy(&tileChanged[(size_t)y * tw], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)tw);
+        ctx->Unmap(tileStage.get(), 0);
+        std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
+        if (refined.empty()) return;  // the predicate saw a change the tiles did not: keep the reported rects
+        rects.swap(refined);
+        dRefined++;
     }
 
     // True if any pixel inside the current rects differs between cmpTex (new) and src[0] (stored).
@@ -1344,6 +1420,11 @@ struct Renderer {
         ID3D11ShaderResourceView* in[2] = {cmpSrv.get(), srv[0][0].get()};
         ctx->PSSetShaderResources(2, 2, in);
         ID3D11RenderTargetView* rt = cmpRtv.get();
+        const bool tiles = !tileFailed && tileRtv && cmpMaskSrv && tileStage;
+        if (tiles) {
+            const float zero[4] = {0, 0, 0, 0};
+            ctx->ClearRenderTargetView(cmpRtv.get(), zero);  // the tile pass reads the whole mask
+        }
         ctx->OMSetRenderTargets(1, &rt, nullptr);
         ctx->Begin(qDiff.get());
         for (const RECT& r : rects) {
@@ -1354,6 +1435,21 @@ struct Renderer {
         ID3D11ShaderResourceView* none[2] = {};
         ctx->PSSetShaderResources(2, 2, none);
         ctx->RSSetState(nullptr);
+        if (tiles) {
+            D3D11_VIEWPORT tvp{0, 0, (float)tw, (float)th, 0, 1};
+            ctx->RSSetViewports(1, &tvp);
+            ID3D11RenderTargetView* trt = tileRtv.get();
+            ctx->OMSetRenderTargets(1, &trt, nullptr);
+            ctx->PSSetShader(psTile.get(), nullptr, 0);
+            ID3D11ShaderResourceView* msk = cmpMaskSrv.get();
+            ctx->PSSetShaderResources(4, 1, &msk);
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* none1 = nullptr;
+            ctx->PSSetShaderResources(4, 1, &none1);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->CopyResource(tileStage.get(), tileRt.get());
+            ctx->RSSetViewports(1, &vp);
+        }
         ctx->Flush();
         BOOL any = TRUE;
         LARGE_INTEGER t0, t1, f;
@@ -1365,7 +1461,9 @@ struct Renderer {
             if ((t1.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * 4) return true;  // GPU busy: do not wait, just redraw
             YieldProcessor();
         }
-        return hr != S_OK || any != FALSE;
+        if (hr != S_OK) return true;
+        if (any != FALSE && tiles) RefineFromTiles(t0.QuadPart, f.QuadPart);
+        return any != FALSE;
     }
 
     // Same-GPU path: copy only the changed regions of the new frame into our persistent copy of the desktop
@@ -1407,22 +1505,36 @@ struct Renderer {
         bool any = false;
         const size_t pitch = (size_t)w * 4;
         const bool skip = haveFrame && GetCfg().skipUnchanged;
+        // per-tile comparison (see RefineRects): a whole-screen update only counts for the tiles that changed
+        const bool refine = skip && tw && th;
+        if (refine) tileChanged.assign((size_t)tw * th, 0);
         for (const RECT& r : rects) {
-            size_t bytes = (size_t)(r.right - r.left) * 4;
-            bool differs = !skip;
             for (LONG y = r.top; y < r.bottom; y++) {
-                const uint8_t* sp = (const uint8_t*)m.pData + (size_t)y * m.RowPitch + (size_t)r.left * 4;
-                uint8_t* dp = shadow.data() + (size_t)y * pitch + (size_t)r.left * 4;
-                if (!differs && memcmp(dp, sp, bytes) != 0) differs = true;
-                memcpy(dp, sp, bytes);
+                const uint8_t* sp = (const uint8_t*)m.pData + (size_t)y * m.RowPitch;
+                uint8_t* dp = shadow.data() + (size_t)y * pitch;
+                if (refine) {
+                    unsigned char* row = &tileChanged[(size_t)(y / TILE) * tw];
+                    for (LONG x = r.left; x < r.right;) {
+                        LONG x1 = std::min<LONG>(r.right, (x / TILE + 1) * TILE);
+                        if (!row[x / TILE] && memcmp(dp + (size_t)x * 4, sp + (size_t)x * 4, (size_t)(x1 - x) * 4) != 0) row[x / TILE] = 1;
+                        x = x1;
+                    }
+                }
+                memcpy(dp + (size_t)r.left * 4, sp + (size_t)r.left * 4, (size_t)(r.right - r.left) * 4);
             }
-            if (!differs) continue;
+        }
+        cctx->Unmap(stage.get(), 0);
+        if (refine) {
+            std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
+            if (refined.size() != rects.size() || refined.empty()) dRefined++;
+            rects.swap(refined);
+        }
+        for (const RECT& r : rects) {
             D3D11_BOX box = BoxOf(r);
             ctx->UpdateSubresource(src[0].get(), 0, &box, shadow.data() + (size_t)r.top * pitch + (size_t)r.left * 4, (UINT)pitch, 0);
             any = true;
         }
         if (!any && skip) dSame++;
-        cctx->Unmap(stage.get(), 0);
         cur = 0;
         return any;
     }
@@ -1841,7 +1953,8 @@ struct Renderer {
                             APP_VERSION, FormatName(capFmt), w, h, cross ? 1 : 0, c.fpsCap, c.motionBypass, c.motionFrames,
                             c.motionWindowMs, c.motionSettleMs, c.linear, c.kernel, c.ctCancel, c.preset);
                         Log("DIAG columns: dda=desktop updates/s draw=overlay frames/s acq=AcquireNextFrame ms ingest=CPU copy ms render=Render() CPU ms "
-                            "present=Present() ms gpu=draw GPU ms lat=DWM present -> overlay Present returned (avg/max ms) buckets=<4/<8/<16/>=16 ms same=updates with identical pixels (skipped)");
+                            "present=Present() ms gpu=draw GPU ms lat=DWM present -> overlay Present returned (avg/max ms) buckets=<4/<8/<16/>=16 ms same=updates with identical pixels (skipped) "
+                            "refined=large updates narrowed to the tiles that really changed");
                     }
                     if (++dOvTick % 10 == 1) {  // overlay window state: is it visible, cloaked by DWM, on the right display?
                         DWORD cloaked = 0;
@@ -1862,14 +1975,14 @@ struct Renderer {
                     }
                     if (dda || frames) {
                         Log("DIAG dda=%d draw=%d moveTiles<=%d rects<=%d area=%.0f/%.0f px acq=%.2f/%.2f ingest=%.2f/%.2f render=%.2f/%.2f "
-                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d",
+                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d refined=%d",
                             dda, frames, dMaxTiles, dMaxRects, dArea.avg(), dArea.mx, dAcq.avg(), dAcq.mx, dIngest.avg(), dIngest.mx,
                             dRender.avg(), dRender.mx, dPresent.avg(), dPresent.mx, dGpu.avg(), dGpu.mx, dLat.avg(), dLat.mx,
-                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame);
+                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dRefined);
                     }
                     dAcq.reset(); dIngest.reset(); dRender.reset(); dPresent.reset(); dGpu.reset(); dLat.reset(); dArea.reset();
                     dBuckets[0] = dBuckets[1] = dBuckets[2] = dBuckets[3] = 0;
-                    dMaxRects = dMaxTiles = dTimeouts = dSame = 0;
+                    dMaxRects = dMaxTiles = dTimeouts = dSame = dRefined = 0;
                 }
                 g_fps = frames;
                 g_ddaFps = dda;

@@ -110,3 +110,33 @@ static inline float CtGate(const float c[7][3], const CtParams& P, float out[3])
     for (int k = 0; k < 3; k++) out[k] = c[3][k] + (Y[3] - c[3][k]) * g;
     return g;
 }
+
+// Change refinement: Windows often reports (nearly) the whole screen as one dirty rectangle although only a few
+// pixels changed (a blinking caret, a small animation). `changed` has one byte per tile x tile block (tw x th,
+// row-major), non-zero where a pixel really changed. Returns the parts of `rects` that fall in changed tiles;
+// horizontal runs of changed tiles are merged. Rect is any struct with left/top/right/bottom.
+template <class Rect>
+static inline std::vector<Rect> RefineRects(const std::vector<Rect>& rects, const std::vector<unsigned char>& changed,
+                                            int tw, int th, int tile, long w, long h) {
+    std::vector<Rect> out;
+    if (tw <= 0 || th <= 0 || (int)changed.size() < tw * th) return rects;
+    for (int ty = 0; ty < th; ty++) {
+        for (int tx = 0; tx < tw;) {
+            if (!changed[(size_t)ty * tw + tx]) { tx++; continue; }
+            int tx1 = tx;
+            while (tx1 + 1 < tw && changed[(size_t)ty * tw + tx1 + 1]) tx1++;
+            long L = (long)tx * tile, T = (long)ty * tile;
+            long R = std::min<long>((long)(tx1 + 1) * tile, w), B = std::min<long>((long)(ty + 1) * tile, h);
+            for (const Rect& r : rects) {
+                Rect c = r;
+                c.left = std::max<long>(r.left, L);
+                c.top = std::max<long>(r.top, T);
+                c.right = std::min<long>(r.right, R);
+                c.bottom = std::min<long>(r.bottom, B);
+                if (c.left < c.right && c.top < c.bottom) out.push_back(c);
+            }
+            tx = tx1 + 1;
+        }
+    }
+    return out;
+}
