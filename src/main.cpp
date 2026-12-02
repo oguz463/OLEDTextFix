@@ -608,16 +608,16 @@ float4 PSDiff(float4 pos : SV_Position) : SV_Target {
 }
 
 // Reduces the PSDiff output to one value per 64x64 tile (the motion tile size), so that a desktop update reported
-// as "the whole screen" only counts for the tiles whose pixels really changed.
-Texture2D<float> diffMask : register(t4);
-float4 PSTile(float4 pos : SV_Position) : SV_Target {
-    int2 base = int2(pos.xy) * 64;
-    [loop] for (int y = 0; y < 64; y++) {
-        [loop] for (int x = 0; x < 64; x++) {
-            if (diffMask.Load(int3(base + int2(x, y), 0)) > 0.5) return float4(1, 1, 1, 1);
-        }
+// as "the whole screen" only counts for the tiles whose pixels really changed. Run twice (8x8, then 8x8 again):
+// 64 independent loads per pixel keep the GPU busy for well under a millisecond even at 4K.
+Texture2D<float> reduceIn : register(t4);
+float4 PSReduce8(float4 pos : SV_Position) : SV_Target {
+    int2 base = int2(pos.xy) * 8;
+    float m = 0;
+    [unroll] for (int y = 0; y < 8; y++) {
+        [unroll] for (int x = 0; x < 8; x++) m = max(m, reduceIn.Load(int3(base + int2(x, y), 0)));
     }
-    return float4(0, 0, 0, 0);
+    return float4(m, m, m, m);
 }
 
 // Optional first pass (WOLED, experimental): removes the colour ClearType adds to grey/white/black text so that
@@ -802,9 +802,13 @@ struct Renderer {
     // per-tile refinement of the change detector (see PSTile); optional
     Com<ID3D11PixelShader> psTile;
     Com<ID3D11ShaderResourceView> cmpMaskSrv;
-    Com<ID3D11Texture2D> tileRt, tileStage;
-    Com<ID3D11RenderTargetView> tileRtv;
+    Com<ID3D11Texture2D> tileRt, tileStage, midRt;
+    Com<ID3D11RenderTargetView> tileRtv, midRtv;
+    Com<ID3D11ShaderResourceView> midSrv;
+    int mw = 0, mh = 0;       // size of the intermediate 8x8-reduced mask
     bool tileFailed = false;
+    const char* lastRefine = "not checked";  // what happened to the last large update (shown in the Motion log)
+    int refineTimeouts = 0;
     std::vector<unsigned char> tileChanged;
     int dRefined = 0;        // diagnostics: large updates narrowed down to the tiles that really changed
     int dSame = 0;           // diagnostics: desktop updates whose pixels were identical
@@ -884,6 +888,9 @@ struct Renderer {
         tileRtv.reset();
         tileRt.reset();
         tileStage.reset();
+        midSrv.reset();
+        midRtv.reset();
+        midRt.reset();
         tileFailed = false;
         cmpTex.reset();
         cmpRt.reset();
@@ -956,7 +963,7 @@ struct Renderer {
         else
             psDiff.reset();
         Com<ID3DBlob> tlb;
-        if (psDiff && compile(kShader, sizeof(kShader) - 1, "PSTile", "ps_5_0", tlb) &&
+        if (psDiff && compile(kShader, sizeof(kShader) - 1, "PSReduce8", "ps_5_0", tlb) &&
             SUCCEEDED(dev->CreatePixelShader(tlb->GetBufferPointer(), tlb->GetBufferSize(), nullptr, psTile.put())))
             ;
         else
@@ -1369,6 +1376,15 @@ struct Renderer {
     void EnsureTiles(D3D11_TEXTURE2D_DESC td) {
         if (!psTile || !tw || !th) { tileFailed = true; return; }
         bool ok = SUCCEEDED(dev->CreateShaderResourceView(cmpRt.get(), nullptr, cmpMaskSrv.put()));
+        mw = (int)(w + 7) / 8;
+        mh = (int)(h + 7) / 8;
+        td.Width = (UINT)mw;
+        td.Height = (UINT)mh;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, midRt.put())) &&
+             SUCCEEDED(dev->CreateRenderTargetView(midRt.get(), nullptr, midRtv.put())) &&
+             SUCCEEDED(dev->CreateShaderResourceView(midRt.get(), nullptr, midSrv.put()));
         td.Width = (UINT)tw;
         td.Height = (UINT)th;
         td.Format = DXGI_FORMAT_R8_UNORM;
@@ -1380,7 +1396,7 @@ struct Renderer {
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tileStage.put()));
         if (!ok) {
-            cmpMaskSrv.reset(); tileRtv.reset(); tileRt.reset(); tileStage.reset();
+            cmpMaskSrv.reset(); tileRtv.reset(); tileRt.reset(); tileStage.reset(); midSrv.reset(); midRtv.reset(); midRt.reset();
             tileFailed = true;
             Log("Change detector: per-tile refinement unavailable");
         }
@@ -1394,15 +1410,25 @@ struct Renderer {
         while ((hr = ctx->Map(tileStage.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m)) == DXGI_ERROR_WAS_STILL_DRAWING) {
             LARGE_INTEGER t;
             QueryPerformanceCounter(&t);
-            if ((t.QuadPart - t0) * 1000 > freq * 4) return;
+            if ((t.QuadPart - t0) * 1000 > freq * 4) {
+                lastRefine = "not narrowed: GPU readback took over 4 ms";
+                if (++refineTimeouts <= 5 || refineTimeouts % 500 == 0)
+                    Log("Change detector: tile readback took over 4 ms (%d times)", refineTimeouts);
+                return;
+            }
             YieldProcessor();
         }
-        if (FAILED(hr)) return;
+        if (FAILED(hr)) { lastRefine = "not narrowed: readback failed"; return; }
         tileChanged.assign((size_t)tw * th, 0);
         for (int y = 0; y < th; y++) memcpy(&tileChanged[(size_t)y * tw], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)tw);
         ctx->Unmap(tileStage.get(), 0);
         std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
-        if (refined.empty()) return;  // the predicate saw a change the tiles did not: keep the reported rects
+        if (refined.empty()) { lastRefine = "not narrowed: no changed tile found"; return; }
+        int n = 0;
+        for (unsigned char v : tileChanged) n += v != 0;
+        static char buf[64];
+        snprintf(buf, sizeof buf, "narrowed to %d changed tiles", n);
+        lastRefine = buf;
         rects.swap(refined);
         dRefined++;
     }
@@ -1420,7 +1446,8 @@ struct Renderer {
         ID3D11ShaderResourceView* in[2] = {cmpSrv.get(), srv[0][0].get()};
         ctx->PSSetShaderResources(2, 2, in);
         ID3D11RenderTargetView* rt = cmpRtv.get();
-        const bool tiles = !tileFailed && tileRtv && cmpMaskSrv && tileStage;
+        const bool tiles = !tileFailed && tileRtv && cmpMaskSrv && tileStage && midRtv && midSrv;
+        lastRefine = tiles ? "not narrowed" : "not narrowed: per-tile check unavailable";
         if (tiles) {
             const float zero[4] = {0, 0, 0, 0};
             ctx->ClearRenderTargetView(cmpRtv.get(), zero);  // the tile pass reads the whole mask
@@ -1436,17 +1463,20 @@ struct Renderer {
         ctx->PSSetShaderResources(2, 2, none);
         ctx->RSSetState(nullptr);
         if (tiles) {
-            D3D11_VIEWPORT tvp{0, 0, (float)tw, (float)th, 0, 1};
-            ctx->RSSetViewports(1, &tvp);
-            ID3D11RenderTargetView* trt = tileRtv.get();
-            ctx->OMSetRenderTargets(1, &trt, nullptr);
             ctx->PSSetShader(psTile.get(), nullptr, 0);
-            ID3D11ShaderResourceView* msk = cmpMaskSrv.get();
-            ctx->PSSetShaderResources(4, 1, &msk);
-            ctx->Draw(3, 0);
-            ID3D11ShaderResourceView* none1 = nullptr;
-            ctx->PSSetShaderResources(4, 1, &none1);
-            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            auto reduce = [&](ID3D11ShaderResourceView* in1, ID3D11RenderTargetView* out1, int ow, int oh) {
+                D3D11_VIEWPORT rvp{0, 0, (float)ow, (float)oh, 0, 1};
+                ctx->RSSetViewports(1, &rvp);
+                ID3D11ShaderResourceView* none1 = nullptr;
+                ctx->PSSetShaderResources(4, 1, &none1);
+                ctx->OMSetRenderTargets(1, &out1, nullptr);
+                ctx->PSSetShaderResources(4, 1, &in1);
+                ctx->Draw(3, 0);
+                ctx->PSSetShaderResources(4, 1, &none1);
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            };
+            reduce(cmpMaskSrv.get(), midRtv.get(), mw, mh);  // 1 value per 8x8 pixels
+            reduce(midSrv.get(), tileRtv.get(), tw, th);       // 1 value per 64x64 pixels
             ctx->CopyResource(tileStage.get(), tileRt.get());
             ctx->RSSetViewports(1, &vp);
         }
@@ -1458,7 +1488,10 @@ struct Renderer {
         HRESULT hr;
         while ((hr = ctx->GetData(qDiff.get(), &any, sizeof any, 0)) == S_FALSE) {
             QueryPerformanceCounter(&t1);
-            if ((t1.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * 4) return true;  // GPU busy: do not wait, just redraw
+            if ((t1.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * 4) {  // GPU busy: do not wait, just redraw
+                lastRefine = "not narrowed: GPU busy for over 4 ms";
+                return true;
+            }
             YieldProcessor();
         }
         if (hr != S_OK) return true;
@@ -1472,6 +1505,7 @@ struct Renderer {
     bool IngestSameGpu(ID3D11Texture2D* frame) {
         double area = 0;
         for (const RECT& r : rects) area += (double)(r.right - r.left) * (r.bottom - r.top);
+        lastRefine = "small update, not checked";
         // Only large updates are checked: small ones are real in practice and not worth the extra pass
         if (haveFrame && GetCfg().skipUnchanged && area >= 0.25 * w * h && EnsureDiff()) {
             for (const RECT& r : rects) {
@@ -1907,8 +1941,8 @@ struct Renderer {
                     if (mostlyMovingLogs < 200) {
                         mostlyMovingLogs++;
                         if (most)
-                            Log("Motion: %d of %d tiles are changing, shown uncorrected until still (last update: %zu rects)",
-                                motionTiles, tw * th, rects.size());
+                            Log("Motion: %d of %d tiles are changing, shown uncorrected until still (last update: %zu rects, %s)",
+                                motionTiles, tw * th, rects.size(), cross ? "cross-GPU" : lastRefine);
                         else
                             Log("Motion: screen still again after %.0f ms", ms(now.QuadPart - mostlyMovingSince));
                     }
@@ -2113,6 +2147,13 @@ static const wchar_t* StatusText() {
 }
 
 static void TrayAdd(bool modify = false) {
+    // Updating the tray icon makes the taskbar redraw, which some systems report as a whole-screen desktop change
+    // (issue #3: a burst every 2 s). The periodic refresh therefore only acts when the tooltip text changed.
+    static wchar_t lastTip[128] = L"";
+    wchar_t tip[128];
+    swprintf(tip, 128, L"OLEDTextFix — %ls", StatusText());
+    if (modify && !wcscmp(tip, lastTip)) return;
+    wcscpy(lastTip, tip);
     NOTIFYICONDATAW n{};
     n.cbSize = sizeof(n);
     n.hWnd = g_msgWnd;
@@ -2120,8 +2161,13 @@ static void TrayAdd(bool modify = false) {
     n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     n.uCallbackMessage = WM_TRAY;
     n.hIcon = g_icon;
-    swprintf(n.szTip, 128, L"OLEDTextFix — %ls", StatusText());
-    Shell_NotifyIconW(modify ? NIM_MODIFY : NIM_ADD, &n);
+    wcscpy(n.szTip, tip);
+    if (modify) {
+        n.uFlags = NIF_TIP;  // only the text: the icon itself never changes
+        if (Shell_NotifyIconW(NIM_MODIFY, &n)) return;
+        n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;  // icon missing (e.g. Explorer restarted): add it again
+    }
+    Shell_NotifyIconW(NIM_ADD, &n);
 }
 static void TrayRemove() {
     NOTIFYICONDATAW n{};
