@@ -348,6 +348,12 @@ subpixel. Please share your measurements in [Issues](https://github.com/oguz463/
 - **Flicker:** turn "Fully opaque overlay" off (some drivers flicker when Windows moves the overlay
   to a hardware plane), set Processing GPU to Automatic and Frame cap to Unlimited. The "Overlay
   hidden" and "Fullscreen pause" lines in `OLEDTextFix.log` show why the overlay was hidden.
+- **The effect turns itself off and on every few seconds:** `OLEDTextFix.log` says which of three
+  causes it is. "Overlay hidden" / "Overlay shown again" lines: the overlay was hidden (the reason is
+  on the line). "Fullscreen pause: ON/off" lines: a window was taken for a fullscreen app (the
+  window class is on the line). "Motion: ... tiles are changing" lines: something kept updating the
+  whole screen, so it was shown uncorrected until it settled; untick "Show moving regions without
+  latency" to check. Please attach the log when reporting it.
 - **"Paused" with HDR on, or the status line mentions the desktop format:** see
   [HDR and Auto Color Management](#hdr-and-auto-color-management). If HDR is off and it still says
   so, "Automatically manage color for apps" is on: turn it off.

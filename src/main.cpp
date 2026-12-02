@@ -798,6 +798,8 @@ struct Renderer {
     std::vector<RECT> acc;  // regions changed since the last draw
     bool accFull = true;
     int hideLogs = 0;
+    bool hideLogged = false;  // the last Hide() was logged: log the matching "shown again"
+    LONGLONG hiddenAt = 0;
     // per-region motion detection: the screen is split into TILE x TILE tiles
     static const int TILE = 64;
     int tw = 0, th = 0;
@@ -811,14 +813,29 @@ struct Renderer {
         if (g_overlayVisible.exchange(false)) {
             SetWindowPos(g_overlay, nullptr, 0, 0, 0, 0,
                          SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            if (why && *why && hideLogs < 300) { hideLogs++; Log("Overlay hidden: %s", why); }
+            if (why && *why && hideLogs < 300) {
+                hideLogs++;
+                hideLogged = true;
+                LARGE_INTEGER t;
+                QueryPerformanceCounter(&t);
+                hiddenAt = t.QuadPart;
+                Log("Overlay hidden: %s", why);
+            }
         }
     }
     void Show() {
         // z-order is only set when showing (periodic "bring to top" could cause flicker)
-        if (!g_overlayVisible.exchange(true))
+        if (!g_overlayVisible.exchange(true)) {
             SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            if (hideLogged) {
+                hideLogged = false;
+                LARGE_INTEGER t, f;
+                QueryPerformanceCounter(&t);
+                QueryPerformanceFrequency(&f);
+                Log("Overlay shown again after %.0f ms", (t.QuadPart - hiddenAt) * 1000.0 / (double)f.QuadPart);
+            }
+        }
     }
 
     void ReleaseSized() {
@@ -1651,6 +1668,9 @@ struct Renderer {
         int frames = 0, dda = 0;
         bool pending = false;
         int motionTiles = 0;
+        bool mostlyMoving = false;  // most tiles are shown uncorrected because they keep changing
+        int mostlyMovingLogs = 0;
+        LONGLONG mostlyMovingSince = 0;
         LONGLONG pendingSince = 0;  // DWM present time of the oldest desktop frame not yet shown by the overlay
         auto ms = [&](LONGLONG ticks) { return ticks * 1000.0 / (double)freq.QuadPart; };
         while (g_running) {
@@ -1765,6 +1785,22 @@ struct Renderer {
                     accFull = true;   // move the whole screen in cross mode
                 }
                 g_motionTiles = motionTiles;
+                // "The effect switches on and off": when nearly every tile counts as moving, the whole
+                // screen is shown uncorrected until it settles. Log it so such reports can be told apart
+                // from the overlay being hidden.
+                bool most = motionTiles * 4 >= tw * th * 3;
+                if (most != mostlyMoving) {
+                    mostlyMoving = most;
+                    if (most) mostlyMovingSince = now.QuadPart;
+                    if (mostlyMovingLogs < 200) {
+                        mostlyMovingLogs++;
+                        if (most)
+                            Log("Motion: %d of %d tiles are changing, shown uncorrected until still (last update: %zu rects)",
+                                motionTiles, tw * th, rects.size());
+                        else
+                            Log("Motion: screen still again after %.0f ms", ms(now.QuadPart - mostlyMovingSince));
+                    }
+                }
             }
             if ((pending || g_forceRedraw) && haveFrame) {
                 QueryPerformanceCounter(&now);
@@ -1870,6 +1906,10 @@ static bool IsFullscreenAppOnTarget() {
     if (!target || MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != target) return false;
     LONG style = GetWindowLongW(fg, GWL_STYLE);
     if ((style & WS_CAPTION) == WS_CAPTION) return false;
+    // A maximized, resizable window without a standard caption (Electron apps, browsers and other custom
+    // title bars) covers the whole monitor when the taskbar auto-hides, but it is not a fullscreen app.
+    // Borderless games and fullscreen video are not resizable.
+    if ((style & WS_THICKFRAME) && IsZoomed(fg)) return false;
     MONITORINFO mi{}; mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(target, &mi)) return false;
     RECT r;
