@@ -145,6 +145,8 @@ struct Config {
     int motionWindowMs = 120;  // ...within this window count as "motion"
     int motionSettleMs = 250;  // re-apply the correction this long after motion stops
     int updateCheck = 1;       // look for a newer release on GitHub and install it
+    wchar_t hotkeyToggle[32] = L"Ctrl+Alt+F";    // global shortcut, "None" = disabled
+    wchar_t hotkeySettings[32] = L"Ctrl+Alt+C";  // global shortcut, "None" = disabled
     int hdr = 0;               // experimental: process HDR (scRGB) desktops instead of pausing
     int overlayTest = OTF_TEST_DEFAULT;      // [Debug] OverlayTest=1: paint the left third of the overlay magenta (is the overlay visible at all?)
     int diag = OTF_DIAG_DEFAULT;  // write latency / timing statistics to OLEDTextFix.log once per second
@@ -273,6 +275,91 @@ static void IniPutI(const wchar_t* sec, const wchar_t* key, int v) {
 
 static const wchar_t* kChKeys[3][2] = {{L"RedX", L"RedY"}, {L"GreenX", L"GreenY"}, {L"BlueX", L"BlueY"}};
 
+// ---- global shortcuts
+
+struct HotkeyOption {
+    const wchar_t* name;   // stored in OLEDTextFix.ini
+    const wchar_t* label;  // shown in Settings and the tray menu
+    UINT mods;             // MOD_* flags; 0 with vk 0 = disabled
+    UINT vk;
+};
+static const HotkeyOption kToggleHotkeys[] = {
+    {L"Ctrl+Alt+F", L"Ctrl+Alt+F", MOD_CONTROL | MOD_ALT, 'F'},
+    {L"Ctrl+Alt+Shift+F", L"Ctrl+Alt+Shift+F", MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'F'},
+    {L"Ctrl+Shift+F", L"Ctrl+Shift+F", MOD_CONTROL | MOD_SHIFT, 'F'},
+    {L"None", L"Disabled", 0, 0},
+};
+static const HotkeyOption kSettingsHotkeys[] = {
+    {L"Ctrl+Alt+C", L"Ctrl+Alt+C", MOD_CONTROL | MOD_ALT, 'C'},
+    {L"Ctrl+Alt+K", L"Ctrl+Alt+K", MOD_CONTROL | MOD_ALT, 'K'},
+    {L"Ctrl+Alt+Shift+K", L"Ctrl+Alt+Shift+K", MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'K'},
+    {L"Ctrl+Shift+C", L"Ctrl+Shift+C", MOD_CONTROL | MOD_SHIFT, 'C'},
+    {L"None", L"Disabled", 0, 0},
+};
+
+// True when AltGr(+Shift)+vk produces a printable character in any installed keyboard layout.
+// Windows reports AltGr as Ctrl+Alt, so RegisterHotKey(Ctrl+Alt+letter) would swallow that character
+// (e.g. AltGr+C = "ć" on the Polish layout).
+static bool AltGrTypesChar(UINT vk, bool shift) {
+    int n = GetKeyboardLayoutList(0, nullptr);
+    if (n <= 0) return false;
+    std::vector<HKL> layouts((size_t)n);
+    if (GetKeyboardLayoutList(n, layouts.data()) <= 0) return false;
+    BYTE ks[256] = {};
+    ks[VK_CONTROL] = 0x80;
+    ks[VK_MENU] = 0x80;
+    if (shift) ks[VK_SHIFT] = 0x80;
+    for (HKL hkl : layouts) {
+        UINT sc = MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl);
+        if (!sc) continue;
+        wchar_t buf[8] = {};
+        int r = ToUnicodeEx(vk, sc, ks, buf, 8, 0x4 /*do not change keyboard state*/, hkl);
+        for (int i = 0; i < r && i < 8; i++)
+            if (buf[i] >= 0x20 && buf[i] != 0x7F) return true;
+    }
+    return false;
+}
+static bool HotkeyConflictsWithAltGr(const HotkeyOption& h) {
+    if (!h.vk) return false;
+    if ((h.mods & MOD_CONTROL) == 0 || (h.mods & MOD_ALT) == 0) return false;
+    return AltGrTypesChar(h.vk, (h.mods & MOD_SHIFT) != 0);
+}
+
+template <size_t N>
+static const HotkeyOption* FindHotkeyOption(const HotkeyOption (&opts)[N], const wchar_t* name) {
+    for (const auto& o : opts)
+        if (wcscmp(o.name, name) == 0) return &o;
+    return nullptr;
+}
+template <size_t N>
+static const HotkeyOption& DefaultHotkeyOption(const HotkeyOption (&opts)[N]) {
+    // Preferred default is opts[0]; if an installed layout uses it to type a character,
+    // take the first option that does not collide with AltGr.
+    for (const auto& o : opts)
+        if (o.vk && !HotkeyConflictsWithAltGr(o)) return o;
+    return opts[0];
+}
+template <size_t N>
+static const HotkeyOption& HotkeyByConfig(const wchar_t* name, const HotkeyOption (&opts)[N]) {
+    if (const HotkeyOption* o = FindHotkeyOption(opts, name)) return *o;
+    return DefaultHotkeyOption(opts);
+}
+template <size_t N>
+static int HotkeyIndex(const HotkeyOption (&opts)[N], const wchar_t* name) {
+    for (size_t i = 0; i < N; i++)
+        if (wcscmp(opts[i].name, name) == 0) return (int)i;
+    return 0;
+}
+template <size_t N>
+static void LoadHotkeySetting(const wchar_t* key, const HotkeyOption (&opts)[N], wchar_t* out, size_t outCount) {
+    wchar_t buf[32] = {};
+    GetPrivateProfileStringW(L"General", key, L"", buf, 32, g_iniPath);
+    const HotkeyOption* o = buf[0] ? FindHotkeyOption(opts, buf) : nullptr;
+    if (!o) o = &DefaultHotkeyOption(opts);  // key missing/unknown: safe default
+    wcsncpy(out, o->name, outCount - 1);
+    out[outCount - 1] = 0;
+}
+
 #ifndef SPI_GETFONTSMOOTHINGORIENTATION
 #define SPI_GETFONTSMOOTHINGORIENTATION 0x2012
 #endif
@@ -301,6 +388,8 @@ static void LoadConfig() {
     c.autoSuspend = IniInt(L"General", L"AutoSuspendFullscreen", c.autoSuspend);
     c.overlayAlpha = IniInt(L"General", L"OverlayAlpha", c.overlayAlpha);
     c.updateCheck = IniInt(L"General", L"CheckForUpdates", c.updateCheck);
+    LoadHotkeySetting(L"HotkeyToggle", kToggleHotkeys, c.hotkeyToggle, 32);
+    LoadHotkeySetting(L"HotkeySettings", kSettingsHotkeys, c.hotkeySettings, 32);
     c.hdr = IniInt(L"General", L"ExperimentalHDR", c.hdr);
     c.diag = IniInt(L"Debug", L"Diagnostics", c.diag);
     c.overlayTest = std::max(0, std::min(2, IniInt(L"Debug", L"OverlayTest", c.overlayTest)));
@@ -352,6 +441,8 @@ static void SaveConfig() {
     IniPutI(L"General", L"AutoSuspendFullscreen", c.autoSuspend);
     IniPutI(L"General", L"OverlayAlpha", c.overlayAlpha);
     IniPutI(L"General", L"CheckForUpdates", c.updateCheck);
+    WritePrivateProfileStringW(L"General", L"HotkeyToggle", c.hotkeyToggle, g_iniPath);
+    WritePrivateProfileStringW(L"General", L"HotkeySettings", c.hotkeySettings, g_iniPath);
     IniPutI(L"General", L"ExperimentalHDR", c.hdr);
     WritePrivateProfileStringW(L"General", L"Preset", c.preset, g_iniPath);
     WritePrivateProfileStringW(L"Performance", L"Gpu", c.gpu, g_iniPath);
@@ -2386,6 +2477,41 @@ enum {
     HK_TOGGLE = 1, HK_CAL = 2,
 };
 
+static bool g_hotToggleActive = false, g_hotSettingsActive = false;
+static int g_hotError[2] = {0, 0};  // 0 = active/disabled, 1 = AltGr conflict, 2 = RegisterHotKey failed
+
+static void RegisterHotkeys() {
+    if (!g_msgWnd) return;
+    UnregisterHotKey(g_msgWnd, HK_TOGGLE);
+    UnregisterHotKey(g_msgWnd, HK_CAL);
+    g_hotToggleActive = g_hotSettingsActive = false;
+    Config c = GetCfg();
+    const HotkeyOption* hs[2] = {&HotkeyByConfig(c.hotkeyToggle, kToggleHotkeys), &HotkeyByConfig(c.hotkeySettings, kSettingsHotkeys)};
+    const int ids[2] = {HK_TOGGLE, HK_CAL};
+    for (int i = 0; i < 2; i++) {
+        const HotkeyOption& h = *hs[i];
+        g_hotError[i] = 0;
+        if (!h.vk) {
+            Log("Hotkey %d disabled", i);
+            continue;
+        }
+        if (HotkeyConflictsWithAltGr(h)) {
+            g_hotError[i] = 1;
+            Log("Hotkey %ls not registered: AltGr+%c types a character in an installed keyboard layout", h.name, (char)h.vk);
+            continue;
+        }
+        if (!RegisterHotKey(g_msgWnd, ids[i], h.mods | MOD_NOREPEAT, h.vk)) {
+            DWORD e = GetLastError();
+            g_hotError[i] = 2;
+            Log("RegisterHotKey %ls failed (error %lu)", h.name, e);
+            continue;
+        }
+        if (i == 0) g_hotToggleActive = true;
+        else g_hotSettingsActive = true;
+        Log("Hotkey %ls registered", h.name);
+    }
+}
+
 static void ShowTrayMenu() {
     Config c = GetCfg();
     LoadPresets();
@@ -2394,8 +2520,15 @@ static void ShowTrayMenu() {
     swprintf(st, 160, L"Status: %ls  (v%ls)", StatusText(), WL_(APP_VERSION));
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (c.enabled ? MF_CHECKED : 0), ID_ENABLE, L"Enabled\tCtrl+Alt+F");
-    AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_SETTINGS, L"Settings...\tCtrl+Alt+C");
+    wchar_t en[64], se[64];
+    const HotkeyOption& th = HotkeyByConfig(c.hotkeyToggle, kToggleHotkeys);
+    const HotkeyOption& sh = HotkeyByConfig(c.hotkeySettings, kSettingsHotkeys);
+    if (g_hotToggleActive) swprintf(en, 64, L"Enabled\t%ls", th.label);
+    else wcscpy(en, L"Enabled");
+    if (g_hotSettingsActive) swprintf(se, 64, L"Settings...\t%ls", sh.label);
+    else wcscpy(se, L"Settings...");
+    AppendMenuW(m, MF_STRING | (c.enabled ? MF_CHECKED : 0), ID_ENABLE, en);
+    AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_SETTINGS, se);
     HMENU pm = CreatePopupMenu();
     for (size_t i = 0; i < g_presets.size() && i < 100; i++) {
         if (i == std::size(kBuiltinPresets) && i < g_presets.size()) AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
@@ -2460,7 +2593,8 @@ static void HandleTrayCommand(UINT id) {
 enum {
     IDC_ENABLED = 1001, IDC_COMPARE, IDC_LINEAR, IDC_CLEARTYPE, IDC_SUSPEND, IDC_AUTOSTART,
     IDC_MONITOR, IDC_PRESET, IDC_DELETE, IDC_NAME, IDC_SAVEAS, IDC_KERNEL,
-    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_SLIDER0 = 1100,
+    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL,
+    IDC_HOTKEY_TOGGLE, IDC_HOTKEY_SETTINGS, IDC_SLIDER0 = 1100,
 };
 
 static const int kSliders = 10;  // 0..5: RX RY GX GY BX BY, 6..7: strength X Y, 8..9: luminance shift X Y
@@ -2469,6 +2603,7 @@ static const wchar_t* kSliderNames[kSliders] = {L"Red  X", L"Red  Y", L"Green  X
 struct SettingsUI {
     HWND wnd = nullptr, pattern = nullptr;
     HWND hdrGeneral, chkEnabled, chkCompare, chkLinear, chkCT, lblCT, chkCtCancel, lblCtCancel, chkSuspend, chkAutostart, lblMon, cmbMon;
+    HWND lblHotToggle, cmbHotToggle, lblHotSettings, cmbHotSettings, lblHotkeyNote;
     HWND hdrPreset, cmbPreset, btnDelete, edtName, btnSaveAs;
     HWND hdrSub, lblSl[kSliders], sl[kSliders], val[kSliders], lblKernel, cmbKernel;
     HWND hdrPerf, lblGpu, cmbGpu, lblFps, cmbFps, chkOpaque, chkMotion, chkHdr;
@@ -2529,6 +2664,31 @@ static void FillPresetCombo() {
     EnableWindow(g_ui.btnDelete, sel > 0 && !g_presets[sel - 1].builtin);
 }
 
+static void UpdateHotkeyNote() {
+    if (!g_ui.wnd) return;
+    Config c = GetCfg();
+    const HotkeyOption& t = HotkeyByConfig(c.hotkeyToggle, kToggleHotkeys);
+    const HotkeyOption& s = HotkeyByConfig(c.hotkeySettings, kSettingsHotkeys);
+    wchar_t b[512] = L"";
+    auto add = [&](const HotkeyOption& h, int err) {
+        if (err == 0) return;
+        wchar_t part[160];
+        if (err == 1)
+            swprintf(part, 160, L"%ls: AltGr+%c types a character in an installed keyboard layout — shortcut disabled.", h.label, (wchar_t)h.vk);
+        else
+            swprintf(part, 160, L"%ls: already in use by another program — shortcut disabled.", h.label);
+        if (b[0]) wcsncat(b, L"  ", 511 - wcslen(b));
+        wcsncat(b, part, 511 - wcslen(b));
+    };
+    add(t, g_hotError[0]);
+    add(s, g_hotError[1]);
+    SetWindowTextW(g_ui.lblHotkeyNote, b);
+    wchar_t label[80];
+    if (t.vk) swprintf(label, 80, L"Effect enabled   (%ls)", t.label);
+    else wcscpy(label, L"Effect enabled");
+    SetWindowTextW(g_ui.chkEnabled, label);
+}
+
 static void UpdateStrengthRows();
 static void SyncControls() {
     if (!g_ui.wnd) return;
@@ -2536,6 +2696,9 @@ static void SyncControls() {
     Config c = GetCfg();
     auto chk = [](HWND h, bool v) { SendMessageW(h, BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0); };
     chk(g_ui.chkEnabled, c.enabled);
+    SendMessageW(g_ui.cmbHotToggle, CB_SETCURSEL, HotkeyIndex(kToggleHotkeys, c.hotkeyToggle), 0);
+    SendMessageW(g_ui.cmbHotSettings, CB_SETCURSEL, HotkeyIndex(kSettingsHotkeys, c.hotkeySettings), 0);
+    UpdateHotkeyNote();
     chk(g_ui.chkCompare, g_bypass);
     chk(g_ui.chkLinear, c.linear);
     chk(g_ui.chkCT, c.cleartype);
@@ -2631,7 +2794,12 @@ static void Layout() {
     Place(g_ui.chkCtCancel, x, y, w, rh); y += rh;
     Place(g_ui.lblCtCancel, x + S(20), y, w - S(20), S(18)); y += S(22);
     Place(g_ui.chkSuspend, x, y, w, rh); y += rh;
-    Place(g_ui.chkAutostart, x, y, w, rh); y += rh + S(6);
+    Place(g_ui.chkAutostart, x, y, w, rh); y += rh + S(4);
+    Place(g_ui.lblHotToggle, x, y + S(4), S(kLabelW), S(20));
+    Place(g_ui.cmbHotToggle, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(30);
+    Place(g_ui.lblHotSettings, x, y + S(4), S(kLabelW), S(20));
+    Place(g_ui.cmbHotSettings, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(30);
+    Place(g_ui.lblHotkeyNote, x + S(20), y, w - S(20), S(34)); y += S(36);
     Place(g_ui.lblMon, x, y + S(4), S(kLabelW), S(20));
     Place(g_ui.cmbMon, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(300)); y += S(36);
 
@@ -2674,7 +2842,7 @@ static void Layout() {
     Place(g_ui.pattern, px, 0, std::max(10, (int)rc.right - px), rc.bottom);
 }
 
-static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1065;
+static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1165;
 
 static void ResizeForDpi() {
     RECT r{0, 0, S(kClientW), S(kClientH)};
@@ -2694,6 +2862,13 @@ static void CreateControls() {
     g_ui.lblCtCancel = Mk(L"STATIC", L"", 0, 0);
     g_ui.chkSuspend = Mk(L"BUTTON", L"Pause for fullscreen games/video", CB, IDC_SUSPEND);
     g_ui.chkAutostart = Mk(L"BUTTON", L"Start with Windows", CB, IDC_AUTOSTART);
+    g_ui.lblHotToggle = Mk(L"STATIC", L"Effect shortcut", 0, 0);
+    g_ui.cmbHotToggle = Mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_HOTKEY_TOGGLE);
+    for (const auto& h : kToggleHotkeys) SendMessageW(g_ui.cmbHotToggle, CB_ADDSTRING, 0, (LPARAM)h.label);
+    g_ui.lblHotSettings = Mk(L"STATIC", L"Settings shortcut", 0, 0);
+    g_ui.cmbHotSettings = Mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_HOTKEY_SETTINGS);
+    for (const auto& h : kSettingsHotkeys) SendMessageW(g_ui.cmbHotSettings, CB_ADDSTRING, 0, (LPARAM)h.label);
+    g_ui.lblHotkeyNote = Mk(L"STATIC", L"", 0, 0);
     g_ui.lblMon = Mk(L"STATIC", L"Monitor:", 0, 0);
     g_ui.cmbMon = Mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, IDC_MONITOR);
 
@@ -2869,6 +3044,34 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     break;
                 case IDC_SUSPEND: EditCfg([&](Config& c) { c.autoSuspend = checked(g_ui.chkSuspend); }); break;
                 case IDC_AUTOSTART: SetAutostart(checked(g_ui.chkAutostart)); break;
+                case IDC_HOTKEY_TOGGLE:
+                    if (code == CBN_SELCHANGE) {
+                        int sel = (int)SendMessageW(g_ui.cmbHotToggle, CB_GETCURSEL, 0, 0);
+                        if (sel >= 0 && sel < (int)std::size(kToggleHotkeys)) {
+                            EditCfg([&](Config& c) {
+                                wcsncpy(c.hotkeyToggle, kToggleHotkeys[sel].name, 31);
+                                c.hotkeyToggle[31] = 0;
+                            });
+                            RegisterHotkeys();
+                            UpdateHotkeyNote();
+                            SaveConfig();
+                        }
+                    }
+                    break;
+                case IDC_HOTKEY_SETTINGS:
+                    if (code == CBN_SELCHANGE) {
+                        int sel = (int)SendMessageW(g_ui.cmbHotSettings, CB_GETCURSEL, 0, 0);
+                        if (sel >= 0 && sel < (int)std::size(kSettingsHotkeys)) {
+                            EditCfg([&](Config& c) {
+                                wcsncpy(c.hotkeySettings, kSettingsHotkeys[sel].name, 31);
+                                c.hotkeySettings[31] = 0;
+                            });
+                            RegisterHotkeys();
+                            UpdateHotkeyNote();
+                            SaveConfig();
+                        }
+                    }
+                    break;
                 case IDC_MONITOR:
                     if (code == CBN_SELCHANGE) {
                         int sel = (int)SendMessageW(g_ui.cmbMon, CB_GETCURSEL, 0, 0);
@@ -3328,8 +3531,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     TrayAdd();
-    RegisterHotKey(g_msgWnd, HK_TOGGLE, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'F');
-    RegisterHotKey(g_msgWnd, HK_CAL, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'C');
+    RegisterHotkeys();
     SetTimer(g_msgWnd, 1, 250, nullptr);
     SetTimer(g_msgWnd, 2, 20000, nullptr);
     if (g_autoNote[0]) SetTimer(g_msgWnd, 3, 8000, nullptr);

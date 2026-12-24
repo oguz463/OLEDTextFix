@@ -54,7 +54,8 @@ OLEDTextFix does not hook text rendering like MacType. Instead it:
 3. Check that the chosen preset matches your panel (see [Presets](#presets)) and compare with the
    **Compare** checkbox.
 
-Later, open Settings by clicking the tray icon or pressing `Ctrl+Alt+C`.
+Later, open Settings by clicking the tray icon or pressing `Ctrl+Alt+C` (on layouts where `AltGr+C`
+types a character, such as Polish `ć`, the Settings shortcut defaults to `Ctrl+Alt+K` instead).
 
 ## Settings window
 
@@ -303,6 +304,17 @@ format (scRGB) instead of 8-bit.
 - `Ctrl+Alt+F`: toggle the effect. Press this first if anything goes wrong.
 - `Ctrl+Alt+C`: open Settings.
 - Tray icon: click for Settings; right-click lists the presets.
+
+Both shortcuts can be changed or disabled in Settings (**Effect shortcut** / **Settings shortcut**) or
+in `OLEDTextFix.ini` (`[General]`, keys `HotkeyToggle` and `HotkeySettings`). Values are
+`Ctrl+Alt+F`, `Ctrl+Alt+Shift+F`, `Ctrl+Shift+F` for the effect, `Ctrl+Alt+C`, `Ctrl+Alt+K`,
+`Ctrl+Alt+Shift+K`, `Ctrl+Shift+C` for Settings, or `None` to disable.
+
+A `Ctrl+Alt+letter` shortcut is not registered when an installed keyboard layout uses
+`AltGr+letter` to type a character (for example `AltGr+C` = `ć` or `AltGr+Shift+C` = `Ć` on the
+Polish layout), so OLEDTextFix does not swallow that character. When the INI keys are missing, the
+app picks a non-conflicting default (`Ctrl+Alt+K` for Settings on Polish); the tray icon always
+opens Settings, and its menu can toggle the effect.
 
 ## Updates
 
