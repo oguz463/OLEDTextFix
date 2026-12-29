@@ -300,20 +300,19 @@ format (scRGB) instead of 8-bit.
 - Not verified on a wide range of setups yet. Reports with your GPU, monitor and the log are very
   welcome.
 
-## Experimental options (1.2.9)
+## Automatic optimisations
 
-All are **off by default** and have **not been tested on real hardware yet**. Turn them on from the tray menu (or in
-`OLEDTextFix.ini`) and please report what you see.
+These are on by default (since 1.3.0). Each can be switched off in `OLEDTextFix.ini` if something looks wrong:
 
-| Tray menu | INI key | What it does |
-|---|---|---|
-| Per-pixel ClearType | `[Filter] PerPixelClearType=1` | QD-OLED, 8-bit SDR: detects ClearType text pixel by pixel, so ClearType and grayscale text each get the right correction. |
-| Partial redraw | `[Performance] PartialPresent=1` | Filters only the changed regions. Lower GPU use; turn it off if parts of the screen look stale. |
-| Less ghosting | `[Performance] TransparentUnchanged=1` | 8-bit SDR: pixels the correction changes by at most 2/255 show the live desktop. |
+| INI key (set to 0 to switch off) | What it does |
+|---|---|
+| `[Filter] AutoClearType` | QD-OLED, 8-bit SDR: detects ClearType text pixel by pixel, so ClearType and grayscale text each get the right correction. The ClearType-compatible checkbox then only applies to HDR / 10-bit desktops. |
+| `[Performance] PartialRedraw` | Filters only the changed regions. |
+| `[Performance] LiveUnchanged` | 8-bit SDR: pixels the correction changes by at most 2/255 show the live desktop, which reduces ghosting. |
 
-`[Performance] BatteryFpsCap=60` (INI only, default 0 = off) limits the frame rate while on battery.
+`[Performance] BatteryFpsCap=60` (default 0 = off) limits the frame rate while on battery.
 
-The ClearType detection and the idea behind "Less ghosting" come from
+The ClearType detection and the idea behind `LiveUnchanged` come from
 [Aspw-w/OLEDTextFix-NoGhosting](https://github.com/Aspw-w/OLEDTextFix-NoGhosting).
 
 ## Shortcuts

@@ -140,10 +140,10 @@ struct Config {
     wchar_t gpu[128] = L"";  // empty = the GPU the monitor is connected to
     int fpsCap = 0;          // 0 = unlimited
     int skipUnchanged = 1;   // do not redraw when the desktop reports a change but the pixels are identical
-    int partialPresent = 0;  // experimental: filter and present only the changed regions
+    int partialPresent = 1;  // filter and present only the changed regions
     int batteryFpsCap = 0;   // frame cap while on battery (0 = same as FpsCap)
-    int transparentUnchanged = 0;  // experimental: overlay is transparent where the correction changes nothing
-    int perPixelCT = 0;      // experimental, QD-OLED: choose ClearType / grayscale offsets per pixel
+    int transparentUnchanged = 1;  // overlay is transparent where the correction changes nothing
+    int perPixelCT = 1;  // QD-OLED: choose ClearType / grayscale offsets per pixel
     int motionBypass = 1;    // show moving regions directly (no added latency)
     int motionFrames = 3;    // this many changed frames...
     int motionWindowMs = 120;  // ...within this window count as "motion"
@@ -403,10 +403,10 @@ static void LoadConfig() {
     GetPrivateProfileStringW(L"Performance", L"Gpu", c.gpu, c.gpu, 128, g_iniPath);
     c.fpsCap = IniInt(L"Performance", L"FpsCap", c.fpsCap);
     c.skipUnchanged = IniInt(L"Performance", L"SkipUnchanged", c.skipUnchanged) ? 1 : 0;
-    c.partialPresent = IniInt(L"Performance", L"PartialPresent", c.partialPresent) ? 1 : 0;
+    c.partialPresent = IniInt(L"Performance", L"PartialRedraw", c.partialPresent) ? 1 : 0;
     c.batteryFpsCap = std::max(0, IniInt(L"Performance", L"BatteryFpsCap", c.batteryFpsCap));
-    c.transparentUnchanged = IniInt(L"Performance", L"TransparentUnchanged", c.transparentUnchanged) ? 1 : 0;
-    c.perPixelCT = IniInt(L"Filter", L"PerPixelClearType", c.perPixelCT) ? 1 : 0;
+    c.transparentUnchanged = IniInt(L"Performance", L"LiveUnchanged", c.transparentUnchanged) ? 1 : 0;
+    c.perPixelCT = IniInt(L"Filter", L"AutoClearType", c.perPixelCT) ? 1 : 0;
     c.motionBypass = IniInt(L"Performance", L"MotionBypass", c.motionBypass);
     c.motionFrames = std::max(2, IniInt(L"Performance", L"MotionFrames", c.motionFrames));
     c.motionWindowMs = std::max(30, IniInt(L"Performance", L"MotionWindowMs", c.motionWindowMs));
@@ -470,10 +470,10 @@ static void SaveConfig() {
     IniPutI(L"Filter", L"LinearLight", c.linear);
     IniPutI(L"Filter", L"ClearTypeMode", c.cleartype);
     IniPutI(L"Filter", L"ClearTypeCancel", c.ctCancel);
-    IniPutI(L"Filter", L"PerPixelClearType", c.perPixelCT);
-    IniPutI(L"Performance", L"PartialPresent", c.partialPresent);
+    IniPutI(L"Filter", L"AutoClearType", c.perPixelCT);
+    IniPutI(L"Performance", L"PartialRedraw", c.partialPresent);
     IniPutI(L"Performance", L"BatteryFpsCap", c.batteryFpsCap);
-    IniPutI(L"Performance", L"TransparentUnchanged", c.transparentUnchanged);
+    IniPutI(L"Performance", L"LiveUnchanged", c.transparentUnchanged);
     IniPutF(L"Filter", L"CTCancelQ0", c.ctQ0);
     IniPutF(L"Filter", L"CTCancelQ1", c.ctQ1);
     IniPutF(L"Filter", L"CTCancelLumaRange", c.ctLuma);
@@ -2691,7 +2691,7 @@ static void OnUpdateResult(int st) {
 // ---------------------------------------------------------------- tray menu
 
 enum {
-    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT, ID_UPD_CHECK, ID_UPD_AUTO, ID_UPD_RESTART, ID_UPD_OPEN, ID_PERPIXEL_CT, ID_PARTIAL, ID_TRANSPARENT,
+    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT, ID_UPD_CHECK, ID_UPD_AUTO, ID_UPD_RESTART, ID_UPD_OPEN, 
     ID_PRESET0 = 300,  // ..399
     HK_TOGGLE = 1, HK_CAL = 2,
 };
@@ -2754,11 +2754,6 @@ static void ShowTrayMenu() {
         AppendMenuW(pm, MF_STRING | (g_presets[i].name == c.preset ? MF_CHECKED : 0), ID_PRESET0 + i, g_presets[i].name.c_str());
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Preset");
-    AppendMenuW(m, MF_STRING | (c.perPixelCT ? MF_CHECKED : 0) | (c.woled ? MF_GRAYED : 0), ID_PERPIXEL_CT,
-                L"Per-pixel ClearType (experimental, QD-OLED)");
-    AppendMenuW(m, MF_STRING | (c.partialPresent ? MF_CHECKED : 0), ID_PARTIAL, L"Partial redraw (experimental)");
-    AppendMenuW(m, MF_STRING | (c.transparentUnchanged ? MF_CHECKED : 0), ID_TRANSPARENT,
-                L"Less ghosting: transparent where unchanged (experimental)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     int us = g_updState.load();
     if (us == UPD_READY) {
@@ -2794,14 +2789,6 @@ static void HandleTrayCommand(UINT id) {
     } else if (id == ID_UPD_CHECK) {
         g_updManual = true;
         StartUpdateCheck();
-    } else if (id == ID_PERPIXEL_CT || id == ID_PARTIAL || id == ID_TRANSPARENT) {
-        EditCfg([id](Config& c) {
-            if (id == ID_PERPIXEL_CT) c.perPixelCT = !c.perPixelCT;
-            else if (id == ID_PARTIAL) c.partialPresent = !c.partialPresent;
-            else c.transparentUnchanged = !c.transparentUnchanged;
-        });
-        g_forceRedraw = true;
-        SaveConfig();
     } else if (id == ID_UPD_AUTO) {
         EditCfg([](Config& c) { c.updateCheck = !c.updateCheck; });
         SaveConfig();
@@ -2870,6 +2857,10 @@ static void UpdateClearTypeLabel() {
     wchar_t b[200];
     swprintf(b, 200, L"Windows ClearType: %ls%ls", on ? (bgr ? L"on (BGR)" : L"on (RGB)") : L"off / grayscale",
              on != mode ? L"  ⚠ does not match this checkbox" : L"  ✓ matches");
+    Config cur = GetCfg();
+    if (cur.perPixelCT && !cur.woled)  // the checkbox then only matters for HDR / 10-bit desktops
+        swprintf(b, 200, L"Windows ClearType: %ls  ✓ detected per pixel (checkbox: HDR / 10-bit only)",
+                 on ? L"on" : L"off / grayscale");
     SetWindowTextW(g_ui.lblCT, b);
 
     // ClearType colour removal: only meaningful on WOLED presets with ClearType text
