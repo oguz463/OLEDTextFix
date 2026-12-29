@@ -194,12 +194,43 @@ static void TestRefine() {
     CHECK(RefineRects(two, std::vector<unsigned char>(2, 1), tw, th, tile, 250, 150).size() == 2);  // bad mask: unchanged
 }
 
+static void TestMarkAndMoving() {
+    // per-pixel ClearType detection on sRGB-encoded rows: white and coloured ClearType text, never grey text
+    const float white[3] = {1, 1, 1}, blue[3] = {0.25f, 0.55f, 1.0f};
+    float px[24][3], win[7][3];
+    for (const float* col : {white, blue}) {
+        MakeText(px, 30.0f, 6.0f, col, false);
+        float maxCt = 0, maxGrey = 0;
+        for (int x = 3; x < 21; x++) {
+            for (int i = 0; i < 7; i++)
+                for (int k = 0; k < 3; k++) win[i][k] = CtLinToSrgb(px[x + i - 3][k]);
+            maxCt = std::max(maxCt, ClearTypeGate(win, false));
+            for (int i = 0; i < 7; i++) {
+                const float v = (x + i - 3) >= 8 && (x + i - 3) < 14 ? 1.0f : 0.0f;
+                for (int k = 0; k < 3; k++) win[i][k] = v * col[k];
+            }
+            maxGrey = std::max(maxGrey, ClearTypeGate(win, false));
+        }
+        CHECK(maxCt > 0.8f);
+        CHECK(maxGrey == 0.0f);
+    }
+
+    struct R { long left, top, right, bottom; };
+    std::vector<long long> until(4 * 4, 0);
+    until[5] = until[6] = 100;  // tiles (1,1) and (2,1) of a 256x256 screen are moving
+    CHECK(OnlyInMovingTiles(std::vector<R>{{80, 80, 170, 110}}, until, 50LL, 4, 4, 64, 256, 256, 6));
+    CHECK(!OnlyInMovingTiles(std::vector<R>{{66, 80, 170, 110}}, until, 50LL, 4, 4, 64, 256, 256, 6));  // margin leaks out
+    CHECK(!OnlyInMovingTiles(std::vector<R>{{80, 80, 170, 110}}, until, 100LL, 4, 4, 64, 256, 256, 6));  // settled
+    CHECK(!OnlyInMovingTiles(std::vector<R>{}, until, 50LL, 4, 4, 64, 256, 256, 6));
+}
+
 int main() {
     TestKernels();
     TestVersions();
     TestWoledNames();
     TestGate();
     TestRefine();
+    TestMarkAndMoving();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

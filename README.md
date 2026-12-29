@@ -154,7 +154,8 @@ correction):
 
 These three are the best trade-offs found between fringing and sharpness; a sweep of the bicubic
 family, Lanczos-2/3/4, windowed-sinc and Gaussian filters found nothing better. On a light
-background all three reduce fringing by a similar 17–18%. **On WOLED keep Sharp**: the other two
+background the simulation gives 46–50% less fringing (earlier versions of this page said 17–18%, which came from
+the simulated image's border). **On WOLED keep Sharp**: the other two
 blur text there.
 
 ### Strength on QD-OLED
@@ -299,6 +300,22 @@ format (scRGB) instead of 8-bit.
 - Not verified on a wide range of setups yet. Reports with your GPU, monitor and the log are very
   welcome.
 
+## Experimental options (1.2.9)
+
+All are **off by default** and have **not been tested on real hardware yet**. Turn them on from the tray menu (or in
+`OLEDTextFix.ini`) and please report what you see.
+
+| Tray menu | INI key | What it does |
+|---|---|---|
+| Per-pixel ClearType | `[Filter] PerPixelClearType=1` | QD-OLED, 8-bit SDR: detects ClearType text pixel by pixel, so ClearType and grayscale text each get the right correction. |
+| Partial redraw | `[Performance] PartialPresent=1` | Filters only the changed regions. Lower GPU use; turn it off if parts of the screen look stale. |
+| Less ghosting | `[Performance] TransparentUnchanged=1` | 8-bit SDR: pixels the correction changes by at most 2/255 show the live desktop. |
+
+`[Performance] BatteryFpsCap=60` (INI only, default 0 = off) limits the frame rate while on battery.
+
+The ClearType detection and the idea behind "Less ghosting" come from
+[Aspw-w/OLEDTextFix-NoGhosting](https://github.com/Aspw-w/OLEDTextFix-NoGhosting).
+
 ## Shortcuts
 
 - `Ctrl+Alt+F`: toggle the effect. Press this first if anything goes wrong.
@@ -338,8 +355,8 @@ the new version. Your settings are kept.
 - The corrected image is about **one frame behind** (~4 ms at 240 Hz) while the cursor is not, so
   a dragged window can feel slightly heavy. "Show moving regions without latency" removes this
   wherever something is moving.
-- Works best with a **dark theme**: in simulation fringing drops by about 55–70% on dark
-  backgrounds and 15–20% on light ones.
+- Works somewhat better with a **dark theme**: in simulation fringing drops by about 55–70% on dark
+  backgrounds and 45–50% on light ones.
 - The Start menu, taskbar and notifications sometimes stay above the overlay and are shown
   uncorrected.
 - Screenshots capture the uncorrected image (intentional).

@@ -20,14 +20,19 @@ c = (R + G + B) / 3
 EMIT = [tuple(R - c), tuple(G - c), tuple(B - c)]  # physical emitters, centred on their mean
 OFF = [tuple(R), tuple(G), tuple(B)]                # preset values (green fixed)
 
+def crop(a):
+    return a[4:-4, 4:-4]  # the image border wraps around in the simulation and would skew light backgrounds
+
+
 if __name__ == "__main__":
     for dark in (True, False):
         src = srgb_to_lin(text_image(dark))
         ideal = perceive(src, [tuple(G - c)] * 3)
-        ce0, le0 = metrics(perceive(src, EMIT), ideal)
+        ideal = crop(ideal)
+        ce0, le0 = metrics(crop(perceive(src, EMIT)), ideal)
         print(f"\n{'Dark' if dark else 'Light'} background   fringing   sharpness   halo")
         for k in FILTERS:
-            ce, le = metrics(perceive(correct(src, OFF, k, 1.0), EMIT), ideal)
+            ce, le = metrics(crop(perceive(correct(src, OFF, k, 1.0), EMIT)), ideal)
             raw = np.stack([sim.shift_channel(src[..., ch], OFF[ch][0], OFF[ch][1], k) for ch in range(3)], -1)
             halo = np.mean(np.clip(raw - 1, 0, None) + np.clip(-raw, 0, None)) * 1000
             print(f"  {k:14s} {100 * (1 - ce / ce0):+6.0f}%   {100 * (1 - le / le0):+6.0f}%   {halo:5.2f}")

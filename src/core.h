@@ -111,6 +111,67 @@ static inline float CtGate(const float c[7][3], const CtParams& P, float out[3])
     return g;
 }
 
+// True if every rectangle, grown by the filter reach `margin`, lies entirely in tiles that are currently "moving"
+// (until[i] > now). The overlay is transparent there, so such a change cannot alter what it shows.
+template <class Rect, class Time>
+static inline bool OnlyInMovingTiles(const std::vector<Rect>& rects, const std::vector<Time>& until, Time now, int tw,
+                                     int th, int tile, long w, long h, long margin) {
+    if (rects.empty() || tw <= 0 || th <= 0 || (int)until.size() < tw * th) return false;
+    for (const Rect& r : rects) {
+        long L = std::max<long>(r.left - margin, 0), T = std::max<long>(r.top - margin, 0);
+        long R = std::min<long>(r.right + margin, w), B = std::min<long>(r.bottom + margin, h);
+        if (L >= R || T >= B) continue;
+        for (long ty = T / tile; ty <= (B - 1) / tile && ty < th; ty++)
+            for (long tx = L / tile; tx <= (R - 1) / tile && tx < tw; tx++)
+                if (!(now < until[(size_t)ty * tw + tx])) return false;
+    }
+    return true;
+}
+
+// Per-pixel ClearType/grayscale mode (from the Aspw-w/OLEDTextFix-NoGhosting fork, MIT). CPU reference of
+// CtText in kShader: was the centre pixel v[3] of a 7-px row (sRGB-encoded) drawn by
+// ClearType? Each channel is normalised to its own range (text of any colour then looks like white on black) before
+// the tests of CtGate: fringes cancel along the row, text-like contrast, smooth 3x-rate subpixel signal.
+static inline float ClearTypeGate(const float v[7][3], bool bgr) {
+    float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f}, ylo = 1e9f, yhi = -1e9f;
+    for (int i = 0; i < 7; i++) {
+        for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], v[i][k]); hi[k] = std::max(hi[k], v[i][k]); }
+        float y = 0.2126f * v[i][0] + 0.7152f * v[i][1] + 0.0722f * v[i][2];
+        ylo = std::min(ylo, y);
+        yhi = std::max(yhi, y);
+    }
+    bool has[3];
+    int nh = 0;
+    for (int k = 0; k < 3; k++) nh += (has[k] = hi[k] - lo[k] > 0.08f);
+    if (!nh) return 0.0f;
+    float n[7][3], Cm[3] = {0, 0, 0}, A = 0;
+    for (int i = 0; i < 7; i++) {
+        float sum = 0;
+        for (int k = 0; k < 3; k++) sum += has[k] ? (v[i][k] - lo[k]) / (hi[k] - lo[k]) : 0.0f;
+        for (int k = 0; k < 3; k++) n[i][k] = has[k] ? (v[i][k] - lo[k]) / (hi[k] - lo[k]) : sum / nh;
+        float avg = (n[i][0] + n[i][1] + n[i][2]) / 3.0f, l2 = 0;
+        for (int k = 0; k < 3; k++) { float c = n[i][k] - avg; Cm[k] += c; l2 += c * c; }
+        A += sqrtf(l2);
+    }
+    for (float& c : Cm) c /= 7.0f;
+    A /= 7.0f;
+    float g = (1.0f - CtSmoothstep(0.5f, 0.8f, sqrtf(Cm[0] * Cm[0] + Cm[1] * Cm[1] + Cm[2] * Cm[2]) / (A + 1e-3f))) *
+              CtSmoothstep(0.02f, 0.06f, A) * CtSmoothstep(0.10f, 0.25f, yhi - ylo);
+    if (g > 0.0f) {
+        float e[5][3];
+        for (int i = 0; i < 5; i++)
+            for (int k = 0; k < 3; k++) e[i][k] = n[i + 1][bgr ? 2 - k : k];
+        float sg[11] = {e[0][2], e[1][0], e[1][1], e[1][2], e[2][0], e[2][1], e[2][2], e[3][0], e[3][1], e[3][2], e[4][0]};
+        float D1 = 0, D2 = 0;
+        for (int k = 1; k <= 9; k++) {
+            D1 += fabsf(sg[k] - sg[k - 1]);
+            D2 += fabsf(sg[k + 1] - 2.0f * sg[k] + sg[k - 1]);
+        }
+        g *= 1.0f - CtSmoothstep(1.0f, 1.3f, D2 / (D1 + 3e-3f));
+    }
+    return g;
+}
+
 // Change refinement: Windows often reports (nearly) the whole screen as one dirty rectangle although only a few
 // pixels changed (a blinking caret, a small animation). `changed` has one byte per tile x tile block (tw x th,
 // row-major), non-zero where a pixel really changed. Returns the parts of `rects` that fall in changed tiles;

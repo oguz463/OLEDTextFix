@@ -140,6 +140,10 @@ struct Config {
     wchar_t gpu[128] = L"";  // empty = the GPU the monitor is connected to
     int fpsCap = 0;          // 0 = unlimited
     int skipUnchanged = 1;   // do not redraw when the desktop reports a change but the pixels are identical
+    int partialPresent = 0;  // experimental: filter and present only the changed regions
+    int batteryFpsCap = 0;   // frame cap while on battery (0 = same as FpsCap)
+    int transparentUnchanged = 0;  // experimental: overlay is transparent where the correction changes nothing
+    int perPixelCT = 0;      // experimental, QD-OLED: choose ClearType / grayscale offsets per pixel
     int motionBypass = 1;    // show moving regions directly (no added latency)
     int motionFrames = 3;    // this many changed frames...
     int motionWindowMs = 120;  // ...within this window count as "motion"
@@ -399,6 +403,10 @@ static void LoadConfig() {
     GetPrivateProfileStringW(L"Performance", L"Gpu", c.gpu, c.gpu, 128, g_iniPath);
     c.fpsCap = IniInt(L"Performance", L"FpsCap", c.fpsCap);
     c.skipUnchanged = IniInt(L"Performance", L"SkipUnchanged", c.skipUnchanged) ? 1 : 0;
+    c.partialPresent = IniInt(L"Performance", L"PartialPresent", c.partialPresent) ? 1 : 0;
+    c.batteryFpsCap = std::max(0, IniInt(L"Performance", L"BatteryFpsCap", c.batteryFpsCap));
+    c.transparentUnchanged = IniInt(L"Performance", L"TransparentUnchanged", c.transparentUnchanged) ? 1 : 0;
+    c.perPixelCT = IniInt(L"Filter", L"PerPixelClearType", c.perPixelCT) ? 1 : 0;
     c.motionBypass = IniInt(L"Performance", L"MotionBypass", c.motionBypass);
     c.motionFrames = std::max(2, IniInt(L"Performance", L"MotionFrames", c.motionFrames));
     c.motionWindowMs = std::max(30, IniInt(L"Performance", L"MotionWindowMs", c.motionWindowMs));
@@ -462,6 +470,10 @@ static void SaveConfig() {
     IniPutI(L"Filter", L"LinearLight", c.linear);
     IniPutI(L"Filter", L"ClearTypeMode", c.cleartype);
     IniPutI(L"Filter", L"ClearTypeCancel", c.ctCancel);
+    IniPutI(L"Filter", L"PerPixelClearType", c.perPixelCT);
+    IniPutI(L"Performance", L"PartialPresent", c.partialPresent);
+    IniPutI(L"Performance", L"BatteryFpsCap", c.batteryFpsCap);
+    IniPutI(L"Performance", L"TransparentUnchanged", c.transparentUnchanged);
     IniPutF(L"Filter", L"CTCancelQ0", c.ctQ0);
     IniPutF(L"Filter", L"CTCancelQ1", c.ctQ1);
     IniPutF(L"Filter", L"CTCancelLumaRange", c.ctLuma);
@@ -614,8 +626,11 @@ struct alignas(16) CBData {
     int base[3][4];
     float wx[3][4];
     float wy[3][4];
-    int size[4];
+    int size[4];     // width - 1, height - 1, 1 = blend the second set by the pre-pass alpha
     int tile[4];
+    int base2[3][4];  // second offset set (ClearType-compatible), used by the per-pixel mode
+    float wx2[3][4];
+    float wy2[3][4];
 };
 
 struct alignas(16) CTData {
@@ -635,8 +650,13 @@ cbuffer CB : register(b0) {
     float4 wyR, wyG, wyB;
     int4 sz;
     int4 tileInfo;  // x = tile size, y = scRGB, z = test mode, w = flat-area threshold (1/255 steps; < 0: raw values, > 0: linear light)
+    int4 base2R, base2G, base2B;
+    float4 wx2R, wx2G, wx2B;
+    float4 wy2R, wy2G, wy2B;
 };
 Texture2D<float> motionMask : register(t1);  // 1 = this tile is currently moving
+Texture2D<float4> desk : register(t5);       // the captured desktop itself (tex may be the pre-pass output)
+float3 Encode(float3 l) { return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055; }
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -682,9 +702,36 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         float3 rg = bb - a;
         if (max(rg.x, max(rg.y, rg.z)) < abs(tileInfo.w) / 255.0) return float4(0, 0, 0, 0);
     }
+    // Per-pixel mode: the pre-pass alpha says how much this pixel looks like ClearType text
+    if (sz.z != 0) {
+        float ctw = tex.Load(int3(p, 0)).a;
+        if (ctw > 0.0) {
+            float r2 = 0, g2 = 0, b2 = 0;
+            [unroll] for (int j = 0; j < 4; j++) {
+                [unroll] for (int i = 0; i < 4; i++) {
+                    int2 o = int2(i, j);
+                    r2 += wx2R[i] * wy2R[j] * tex.Load(int3(clamp(p + base2R.xy + o, int2(0, 0), sz.xy), 0)).r;
+                    g2 += wx2G[i] * wy2G[j] * tex.Load(int3(clamp(p + base2G.xy + o, int2(0, 0), sz.xy), 0)).g;
+                    b2 += wx2B[i] * wy2B[j] * tex.Load(int3(clamp(p + base2B.xy + o, int2(0, 0), sz.xy), 0)).b;
+                }
+            }
+            r = lerp(r, r2, ctw);
+            g = lerp(g, g2, ctw);
+            b = lerp(b, b2, ctw);
+        }
+    }
     // HDR / Advanced Color desktops are scRGB (linear, FP16): values above 1 and below 0 are valid
-    if (tileInfo.y != 0) return float4(r, g, b, 1.0);
-    return float4(saturate(float3(r, g, b)), 1.0);
+    // Only limit the kernel's undershoot: never go below the smallest sample used (or 0), so wide-gamut negatives stay
+    if (tileInfo.y != 0) return float4(max(float3(r, g, b), min(lo, float3(0, 0, 0))), 1.0);
+    float3 F = saturate(float3(r, g, b));
+    // Optional (sz.w: 1 = linear-light views, 2 = encoded): pixels the correction changes by at most 2 steps of 255
+    // stay transparent, so the live desktop shows there without the overlay's delay. Idea from the NoGhosting fork.
+    if (sz.w != 0) {
+        float3 P = desk.Load(int3(p, 0)).rgb;
+        float3 a = sz.w == 1 ? Encode(F) : F, q = sz.w == 1 ? Encode(P) : P;
+        if (!any(abs(round(a * 255.0) - round(q * 255.0)) > 2.0)) return float4(0, 0, 0, 0);
+    }
+    return float4(F, 1.0);
 }
 
 // Change detector: draws a pixel only where the new capture differs from the stored one. An occlusion predicate
@@ -717,7 +764,7 @@ float4 PSReduce8(float4 pos : SV_Position) : SV_Target {
 // contrast, and the 3x-rate subpixel signal is smooth. The result keeps each pixel's exact luminance.
 cbuffer CTCB : register(b1) {
     float4 ctGate;   // x = q0 (0.50), y = q1 (0.80), z = lumaRange lr0 (0.25), w = amount (1.0)
-    float4 ctRough;  // x = r0 (1.00), y = r1 (1.30), z = invWhite (always 1: 8-bit capture only), w = unused
+    float4 ctRough;  // x = r0 (1.00), y = r1 (1.30), z = invWhite (always 1: 8-bit capture only), w = 1: only mark
     int4   ctMode;   // x = input is sRGB-encoded (decode it), y = encode output to sRGB, z = BGR ClearType, w = scRGB (no saturate)
     int4   ctSize;   // x = width - 1, y = height - 1
 };
@@ -727,6 +774,51 @@ static const float3 LW = float3(0.2126, 0.7152, 0.0722);
 float3 SrgbToLin(float3 e) { return e <= 0.04045 ? e / 12.92 : pow((e + 0.055) / 1.055, 2.4); }
 float3 LinToSrgb(float3 l) { l = max(l, 0); return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(l, 1.0 / 2.4) - 0.055; }
 float  Ramp(float e0, float e1, float x) { return smoothstep(e0, e1, x); }
+
+// Was the centre pixel v[3] of a 7-px row (sRGB-encoded) drawn by ClearType? Each channel is normalised to its own
+// range first, so coloured text looks like white on black. From the OLEDTextFix-NoGhosting fork (Aspw-w, MIT).
+// Same maths as ClearTypeGate in core.h (tested there).
+float CtText(float3 v[7], bool bgr) {
+    float3 lo = 1e9, hi = -1e9;
+    float ylo = 1e9, yhi = -1e9;
+    [unroll] for (int i = 0; i < 7; i++) {
+        lo = min(lo, v[i]);
+        hi = max(hi, v[i]);
+        float y = dot(v[i], float3(0.2126, 0.7152, 0.0722));
+        ylo = min(ylo, y);
+        yhi = max(yhi, y);
+    }
+    float3 rg = hi - lo;
+    float3 has = rg > 0.08 ? 1.0 : 0.0;
+    float nh = has.x + has.y + has.z;
+    if (nh == 0) return 0.0;
+    float3 n[7];
+    float3 Cm = 0;
+    float A = 0;
+    [unroll] for (int k = 0; k < 7; k++) {
+        float3 q = (v[k] - lo) / max(rg, 1e-6) * has;
+        q = has > 0.5 ? q : dot(q, 1.0) / nh;
+        n[k] = q;
+        float3 C = q - dot(q, 1.0) / 3.0;
+        Cm += C;
+        A += length(C);
+    }
+    Cm /= 7.0;
+    A /= 7.0;
+    float g = (1.0 - smoothstep(0.5, 0.8, length(Cm) / (A + 1e-3))) * smoothstep(0.02, 0.06, A) * smoothstep(0.10, 0.25, yhi - ylo);
+    if (g > 0.0) {
+        float3 e0 = n[1], e1 = n[2], e2 = n[3], e3 = n[4], e4 = n[5];
+        if (bgr) { e0 = e0.bgr; e1 = e1.bgr; e2 = e2.bgr; e3 = e3.bgr; e4 = e4.bgr; }
+        float s[11] = {e0.b, e1.r, e1.g, e1.b, e2.r, e2.g, e2.b, e3.r, e3.g, e3.b, e4.r};
+        float D1 = 0, D2 = 0;
+        [unroll] for (int m = 1; m <= 9; m++) {
+            D1 += abs(s[m] - s[m - 1]);
+            D2 += abs(s[m + 1] - 2.0 * s[m] + s[m - 1]);
+        }
+        g *= 1.0 - smoothstep(1.0, 1.3, D2 / (D1 + 3e-3));
+    }
+    return g;
+}
 
 float4 PSCancel(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
@@ -768,6 +860,12 @@ float4 PSCancel(float4 pos : SV_Position) : SV_Target {
         g *= 1.0 - Ramp(ctRough.x, ctRough.y, D2 / (D1 + 3e-3));
     }
     g *= ctGate.w;
+    if (ctRough.w != 0) {
+        // Per-pixel mode: keep the colour, return the ClearType weight in alpha
+        float3 v[7];
+        [unroll] for (int m = 0; m < 7; m++) v[m] = LinToSrgb(saturate(c[m] * ctRough.z));
+        return float4(tex.Load(int3(p, 0)).rgb, CtText(v, ctMode.z != 0));
+    }
     // Desaturate toward the pixel's own luminance: Y is exact and the result is a convex mix of the pixel and
     // a grey of the same luminance, so it never leaves [0,1] (SDR) and never adds negative scRGB values.
     float3 o = lerp(c[3], Y[3].xxx, g);
@@ -913,6 +1011,25 @@ struct Renderer {
     Com<ID3D11RenderTargetView> outRtv[2];
     std::vector<RECT> acc;  // regions changed since the last draw
     bool accFull = true;
+    std::vector<RECT> prevDirty;  // partial present: regions of the previous frame (the other back buffer lags by one)
+    bool prevFull = true;
+    CBData lastCb{};
+    HANDLE spinTimer = nullptr;
+
+    // While waiting for the GPU: spin briefly, then sleep about half a millisecond at a time (saves CPU power)
+    void Backoff(LONGLONG elapsed, LONGLONG freq) {
+        if (elapsed * 1000000 > freq * 300) {
+            if (!spinTimer) spinTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+            LARGE_INTEGER due;
+            due.QuadPart = -5000;  // 0.5 ms
+            if (spinTimer && SetWaitableTimer(spinTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(spinTimer, 2);
+                return;
+            }
+        }
+        YieldProcessor();
+    }
+
     int hideLogs = 0;
     bool hideLogged = false;  // the last Hide() was logged: log the matching "shown again"
     LONGLONG hiddenAt = 0;
@@ -967,6 +1084,8 @@ struct Renderer {
         outDisp.reset();
         acc.clear();
         accFull = true;
+        prevDirty.clear();
+        prevFull = true;
         maskSrv.reset();
         maskTex.reset();
         ctRtv.reset();
@@ -1344,7 +1463,23 @@ struct Renderer {
             // Auto Color Management (SDR output, 16-bit desktop): the overlay comes out black or far too dark here, so
             // leave the desktop alone rather than show a wrong picture
             static bool logged = false;
-            if (!logged) { logged = true; Log("Auto Color Management is on: paused (the 16-bit desktop is not supported yet)"); }
+            if (!logged) {
+                logged = true;
+                Log("Auto Color Management is on: paused (the 16-bit desktop is not supported yet)");
+                // Diagnostic for a future fix: which format do the captured frames really have?
+                DXGI_OUTDUPL_FRAME_INFO fi{};
+                Com<IDXGIResource> res;
+                if (SUCCEEDED(dup->AcquireNextFrame(500, &fi, res.put()))) {
+                    Com<ID3D11Texture2D> t;
+                    if (SUCCEEDED(res.as(t))) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        t->GetDesc(&td);
+                        Log("ACM: captured texture format %d (mode reports %d)", (int)td.Format, (int)f);
+                    }
+                    res.reset();
+                    dup->ReleaseFrame();
+                }
+            }
             dup.reset();
             g_status = ST_ACM;
             return false;
@@ -1507,7 +1642,7 @@ struct Renderer {
                     Log("Change detector: tile readback took over 4 ms (%d times)", refineTimeouts);
                 return;
             }
-            YieldProcessor();
+            Backoff(t.QuadPart - t0, freq);
         }
         if (FAILED(hr)) { lastRefine = "not narrowed: readback failed"; return; }
         tileChanged.assign((size_t)tw * th, 0);
@@ -1583,7 +1718,7 @@ struct Renderer {
                 lastRefine = "not narrowed: GPU busy for over 4 ms";
                 return true;
             }
-            YieldProcessor();
+            Backoff(t1.QuadPart - t0.QuadPart, f.QuadPart);
         }
         if (hr != S_OK) return true;
         if (any != FALSE && tiles) RefineFromTiles(t0.QuadPart, f.QuadPart);
@@ -1705,6 +1840,9 @@ struct Renderer {
         dQPending = -1;
     }
 
+    ULONGLONG ctCheckedAt = 0;
+    bool winClearType = true;
+
     // FP16 target for the ClearType pre-pass, created lazily so QD-OLED users never pay the memory
     bool EnsureCt() {
         if (ctTex && ctSrv && ctRtv) return true;
@@ -1735,8 +1873,17 @@ struct Renderer {
         Config c = GetCfg();
         bool bypass = g_bypass.load();
         // pre-pass only for WOLED layouts, 8-bit capture (HDR/10-bit untested), and when the user turned it on
-        bool ctOn = !bypass && c.ctCancel && c.woled && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM && EnsureCt();
-        lastCtOn = ctOn;
+        bool ctWanted = !bypass && c.ctCancel && c.woled && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM;
+        // With Windows ClearType off there is nothing to remove: skip the pass (and keep the flat-area test below).
+        // The setting is re-read at most once a second.
+        if (ctWanted && GetTickCount64() - ctCheckedAt >= 1000) {
+            ctCheckedAt = GetTickCount64();
+            winClearType = DetectClearType();
+        }
+        bool ctOn = ctWanted && winClearType && EnsureCt();
+        bool perPixel = !bypass && c.perPixelCT && !c.woled && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM && EnsureCt();
+        const bool prePass = ctOn || perPixel;
+        lastCtOn = prePass;
         CBData d{};
         const float lumX = c.woled ? c.lumX : 0.0f, lumY = c.woled ? c.lumY : 0.0f;  // WOLED layouts only
         for (int ch = 0; ch < 3; ch++) {
@@ -1749,20 +1896,27 @@ struct Renderer {
                 // ClearType-compatible mode: ClearType already draws red shifted by -1/3 px and blue by +1/3 px
                 // (reversed for BGR). Required shift = panel position - position ClearType assumes.
                 float ct = 0;
-                if (c.cleartype && !ctOn && ch != 1) ct = ((ch == 0) != g_ctBGR.load()) ? -1.0f / 3 : 1.0f / 3;
+                const float ctShift = ch == 1 ? 0.0f : ((ch == 0) != g_ctBGR.load()) ? -1.0f / 3 : 1.0f / 3;
+                if (c.cleartype && !perPixel && !(ctWanted && (ctOn || !winClearType))) ct = ctShift;
+                if (perPixel) {  // first set: grayscale text; second set: ClearType text
+                    ChannelTaps((c.off[ch][0] - ctShift) * c.strength + lumX, c.kernel, d.base2[ch][0], d.wx2[ch]);
+                    ChannelTaps(c.off[ch][1] * (StrengthYShown(c) ? c.strengthY : c.strength) + lumY, c.kernel, d.base2[ch][1], d.wy2[ch]);
+                }
                 ChannelTaps((c.off[ch][0] - ct) * c.strength + lumX, c.kernel, d.base[ch][0], d.wx[ch]);
                 ChannelTaps(c.off[ch][1] * (StrengthYShown(c) ? c.strengthY : c.strength) + lumY, c.kernel, d.base[ch][1], d.wy[ch]);
             }
         }
         d.size[0] = (int)w - 1;
         d.size[1] = (int)h - 1;
+        d.size[2] = perPixel ? 1 : 0;
         d.tile[0] = TILE;
         d.tile[2] = c.overlayTest;
         {
             Com<ID3D11RenderTargetView>* v0 = cross ? outRtv : rtv;
             bool lin0 = c.linear && srv[cur][1] && v0[1];
             bool scrgb = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
-            d.tile[3] = (c.flatSkip > 0 && !bypass && !ctOn && !scrgb) ? (lin0 ? c.flatSkip : -c.flatSkip) : 0;
+            d.tile[3] = (c.flatSkip > 0 && !bypass && !scrgb) ? (lin0 ? c.flatSkip : -c.flatSkip) : 0;
+            d.size[3] = (c.transparentUnchanged && !bypass && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (lin0 ? 1 : 2) : 0;
         }
         d.tile[1] = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;  // scRGB: no clamping
         ctx->UpdateSubresource(maskTex.get(), 0, nullptr, mask.data(), (UINT)tw, 0);
@@ -1781,12 +1935,15 @@ struct Renderer {
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->IASetInputLayout(nullptr);
         ctx->VSSetShader(vs.get(), nullptr, 0);
-        if (ctOn) {
-            // pass 1: remove ClearType colour; output is in the same space the main pass expects (linear when it
+        ID3D11ShaderResourceView* original = sv;
+        const bool diagOn = GetCfg().diag != 0;
+        if (diagOn) DiagGpuBegin();  // includes the pre-pass
+        if (prePass) {
+            // pass 1: remove ClearType colour (or only mark it, in per-pixel mode); output is in the same space the main pass expects (linear when it
             // reads the sRGB view, sRGB-encoded otherwise), so the main pass only reads ctSrv instead of the capture
             CTData t{};
             t.gate[0] = c.ctQ0; t.gate[1] = c.ctQ1; t.gate[2] = c.ctLuma; t.gate[3] = c.ctAmount;
-            t.rough[0] = c.ctRough0; t.rough[1] = c.ctRough1; t.rough[2] = 1.0f;
+            t.rough[0] = c.ctRough0; t.rough[1] = c.ctRough1; t.rough[2] = 1.0f; t.rough[3] = perPixel ? 1.0f : 0.0f;
             t.mode[0] = t.mode[1] = lin ? 0 : 1;
             t.mode[2] = g_ctBGR.load() ? 1 : 0;
             t.size[0] = (int)w - 1; t.size[1] = (int)h - 1;
@@ -1806,23 +1963,64 @@ struct Renderer {
             ctx->PSSetShaderResources(0, 1, &none1);
             sv = ctSrv.get();
         }
-        const bool diagOn = GetCfg().diag != 0;
-        if (diagOn) DiagGpuBegin();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
         ctx->PSSetShader(ps.get(), nullptr, 0);
         ID3D11Buffer* b = cb.get();
         ctx->PSSetConstantBuffers(0, 1, &b);
         ID3D11ShaderResourceView* svs[2] = {sv, maskSrv.get()};
         ctx->PSSetShaderResources(0, 2, svs);
-        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(5, 1, &original);
+        // Partial redraw: only what changed since the last two frames. Anything that could change other pixels
+        // (mask, settings, resize) forces a full frame, and so does the frame after it (two back buffers).
+        std::vector<RECT> area;
+        bool partial = false;
+        if (!cross) {
+            const bool curFull = accFull || acc.empty() || memcmp(&d, &lastCb, sizeof d) != 0;
+            std::vector<RECT> cur;
+            if (!curFull) {
+                const LONG M = prePass ? 10 : 6;
+                for (RECT r : acc) {
+                    r.left = std::max(0L, r.left - M);
+                    r.top = std::max(0L, r.top - M);
+                    r.right = std::min((LONG)w, r.right + M);
+                    r.bottom = std::min((LONG)h, r.bottom + M);
+                    if (r.right > r.left && r.bottom > r.top) cur.push_back(r);
+                }
+            }
+            partial = c.partialPresent && !c.overlayTest && rsScissor && !curFull && !prevFull && !cur.empty() &&
+                      cur.size() + prevDirty.size() <= 32;
+            if (partial) {
+                area = cur;
+                area.insert(area.end(), prevDirty.begin(), prevDirty.end());
+            }
+            prevFull = curFull || cur.empty();
+            prevDirty.swap(cur);
+            lastCb = d;
+            acc.clear();
+            accFull = false;
+        }
+        if (partial) {
+            ctx->RSSetState(rsScissor.get());
+            for (const RECT& r : area) {
+                ctx->RSSetScissorRects(1, &r);
+                ctx->Draw(3, 0);
+            }
+            ctx->RSSetState(nullptr);
+        } else {
+            ctx->Draw(3, 0);
+        }
         ID3D11ShaderResourceView* nullSrv[2] = {};
+        ctx->PSSetShaderResources(5, 1, nullSrv);
         ctx->PSSetShaderResources(0, 2, nullSrv);
         if (diagOn) DiagGpuEnd();
         if (cross && !TransferToDisplay()) return;
         LARGE_INTEGER pf, p0, p1;
         QueryPerformanceFrequency(&pf);
         QueryPerformanceCounter(&p0);
-        HRESULT ph = sc->Present(0, 0);
+        DXGI_PRESENT_PARAMETERS pp{};
+        pp.DirtyRectsCount = partial ? (UINT)area.size() : 0;
+        pp.pDirtyRects = partial ? area.data() : nullptr;
+        HRESULT ph = sc->Present1(0, 0, &pp);
         QueryPerformanceCounter(&p1);
         if (ph != S_OK && dPresentLogs < 20) { dPresentLogs++; Log("Present returned 0x%08lx", (unsigned long)ph); }
         dLastPresentMs = (p1.QuadPart - p0.QuadPart) * 1000.0 / pf.QuadPart;
@@ -1898,6 +2096,17 @@ struct Renderer {
         return mask != lastMask;
     }
 
+    bool onBattery = false;
+    ULONGLONG powerCheckedAt = 0;
+    bool OnBattery() {
+        if (GetTickCount64() - powerCheckedAt >= 2000) {
+            powerCheckedAt = GetTickCount64();
+            SYSTEM_POWER_STATUS ps{};
+            onBattery = GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0;
+        }
+        return onBattery;
+    }
+
     void Loop() {
         LARGE_INTEGER freq, lastRender{}, statT0, now;
         QueryPerformanceFrequency(&freq);
@@ -1943,7 +2152,9 @@ struct Renderer {
             g_status = ST_ACTIVE;
 
             // frame cap: if a draw is pending, wake up no later than when the interval elapses
-            LONGLONG interval = c.fpsCap > 0 ? freq.QuadPart / c.fpsCap : 0;
+            int cap = c.fpsCap;
+            if (c.batteryFpsCap > 0 && OnBattery() && (cap <= 0 || c.batteryFpsCap < cap)) cap = c.batteryFpsCap;
+            LONGLONG interval = cap > 0 ? freq.QuadPart / cap : 0;
             UINT timeout = 50;
             QueryPerformanceCounter(&now);
             if ((pending || g_forceRedraw) && haveFrame && interval) {
@@ -2003,11 +2214,19 @@ struct Renderer {
                         }
                         haveFrame = true;
                         if (changed) {
-                            if (!pending && fi.LastPresentTime.QuadPart) pendingSince = fi.LastPresentTime.QuadPart;
-                            pending = true;
                             QueryPerformanceCounter(&now);
                             MarkTiles(now.QuadPart, freq.QuadPart, c);
-                            if (cross) acc.insert(acc.end(), rects.begin(), rects.end());
+                            acc.insert(acc.end(), rects.begin(), rects.end());
+                            if (acc.size() > 256) { acc.clear(); accFull = true; }
+                            // Changes that only touch tiles already shown uncorrected (steady video) alter
+                            // nothing in the overlay: no need to draw. A mask change below still draws.
+                            const bool hidden = c.motionBypass && !g_bypass && !c.overlayTest &&
+                                                OnlyInMovingTiles(rects, tUntil, now.QuadPart, tw, th, TILE, (long)w,
+                                                                  (long)h, lastCtOn ? 10 : 6);
+                            if (!hidden) {
+                                if (!pending && fi.LastPresentTime.QuadPart) pendingSince = fi.LastPresentTime.QuadPart;
+                                pending = true;
+                            }
                         }
                     }
                 }
@@ -2472,7 +2691,7 @@ static void OnUpdateResult(int st) {
 // ---------------------------------------------------------------- tray menu
 
 enum {
-    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT, ID_UPD_CHECK, ID_UPD_AUTO, ID_UPD_RESTART, ID_UPD_OPEN,
+    ID_ENABLE = 100, ID_SETTINGS, ID_EXIT, ID_UPD_CHECK, ID_UPD_AUTO, ID_UPD_RESTART, ID_UPD_OPEN, ID_PERPIXEL_CT, ID_PARTIAL, ID_TRANSPARENT,
     ID_PRESET0 = 300,  // ..399
     HK_TOGGLE = 1, HK_CAL = 2,
 };
@@ -2535,6 +2754,11 @@ static void ShowTrayMenu() {
         AppendMenuW(pm, MF_STRING | (g_presets[i].name == c.preset ? MF_CHECKED : 0), ID_PRESET0 + i, g_presets[i].name.c_str());
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Preset");
+    AppendMenuW(m, MF_STRING | (c.perPixelCT ? MF_CHECKED : 0) | (c.woled ? MF_GRAYED : 0), ID_PERPIXEL_CT,
+                L"Per-pixel ClearType (experimental, QD-OLED)");
+    AppendMenuW(m, MF_STRING | (c.partialPresent ? MF_CHECKED : 0), ID_PARTIAL, L"Partial redraw (experimental)");
+    AppendMenuW(m, MF_STRING | (c.transparentUnchanged ? MF_CHECKED : 0), ID_TRANSPARENT,
+                L"Less ghosting: transparent where unchanged (experimental)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     int us = g_updState.load();
     if (us == UPD_READY) {
@@ -2570,6 +2794,14 @@ static void HandleTrayCommand(UINT id) {
     } else if (id == ID_UPD_CHECK) {
         g_updManual = true;
         StartUpdateCheck();
+    } else if (id == ID_PERPIXEL_CT || id == ID_PARTIAL || id == ID_TRANSPARENT) {
+        EditCfg([id](Config& c) {
+            if (id == ID_PERPIXEL_CT) c.perPixelCT = !c.perPixelCT;
+            else if (id == ID_PARTIAL) c.partialPresent = !c.partialPresent;
+            else c.transparentUnchanged = !c.transparentUnchanged;
+        });
+        g_forceRedraw = true;
+        SaveConfig();
     } else if (id == ID_UPD_AUTO) {
         EditCfg([](Config& c) { c.updateCheck = !c.updateCheck; });
         SaveConfig();
