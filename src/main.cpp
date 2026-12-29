@@ -2664,27 +2664,28 @@ static void FillPresetCombo() {
     EnableWindow(g_ui.btnDelete, sel > 0 && !g_presets[sel - 1].builtin);
 }
 
+static void Layout();
+
 static void UpdateHotkeyNote() {
     if (!g_ui.wnd) return;
     Config c = GetCfg();
     const HotkeyOption& t = HotkeyByConfig(c.hotkeyToggle, kToggleHotkeys);
     const HotkeyOption& s = HotkeyByConfig(c.hotkeySettings, kSettingsHotkeys);
-    wchar_t b[512] = L"";
+    wchar_t b[256] = L"";
     auto add = [&](const HotkeyOption& h, int err) {
         if (err == 0) return;
-        wchar_t part[160];
-        if (err == 1)
-            swprintf(part, 160, L"%ls: AltGr+%c types a character in an installed keyboard layout — shortcut disabled.", h.label, (wchar_t)h.vk);
-        else
-            swprintf(part, 160, L"%ls: already in use by another program — shortcut disabled.", h.label);
-        if (b[0]) wcsncat(b, L"  ", 511 - wcslen(b));
-        wcsncat(b, part, 511 - wcslen(b));
+        wchar_t part[96];
+        swprintf(part, 96, L"%ls%ls (%ls)", b[0] ? L", " : L"Shortcut off: ", h.label,
+                 err == 1 ? L"AltGr types a character" : L"in use by another app");
+        wcsncat(b, part, 255 - wcslen(b));
     };
     add(t, g_hotError[0]);
     add(s, g_hotError[1]);
     SetWindowTextW(g_ui.lblHotkeyNote, b);
+    ShowWindow(g_ui.lblHotkeyNote, b[0] ? SW_SHOW : SW_HIDE);
+    Layout();  // the note row takes space only while it has text
     wchar_t label[80];
-    if (t.vk) swprintf(label, 80, L"Effect enabled   (%ls)", t.label);
+    if (g_hotToggleActive) swprintf(label, 80, L"Effect enabled   (%ls)", t.label);
     else wcscpy(label, L"Effect enabled");
     SetWindowTextW(g_ui.chkEnabled, label);
 }
@@ -2795,11 +2796,14 @@ static void Layout() {
     Place(g_ui.lblCtCancel, x + S(20), y, w - S(20), S(18)); y += S(22);
     Place(g_ui.chkSuspend, x, y, w, rh); y += rh;
     Place(g_ui.chkAutostart, x, y, w, rh); y += rh + S(4);
-    Place(g_ui.lblHotToggle, x, y + S(4), S(kLabelW), S(20));
-    Place(g_ui.cmbHotToggle, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(30);
-    Place(g_ui.lblHotSettings, x, y + S(4), S(kLabelW), S(20));
-    Place(g_ui.cmbHotSettings, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(30);
-    Place(g_ui.lblHotkeyNote, x + S(20), y, w - S(20), S(34)); y += S(36);
+    // both shortcuts share one row so the buttons stay on screen at 1080p
+    Place(g_ui.lblHotToggle, x, y + S(4), S(70), S(20));
+    Place(g_ui.cmbHotToggle, x + S(74), y, S(146), S(200));
+    Place(g_ui.lblHotSettings, x + S(230), y + S(4), S(80), S(20));
+    Place(g_ui.cmbHotSettings, x + S(314), y, w - S(314), S(200)); y += S(30);
+    if (GetWindowTextLengthW(g_ui.lblHotkeyNote) > 0) {
+        Place(g_ui.lblHotkeyNote, x, y, w, S(18)); y += S(20);
+    }
     Place(g_ui.lblMon, x, y + S(4), S(kLabelW), S(20));
     Place(g_ui.cmbMon, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(300)); y += S(36);
 
@@ -2842,7 +2846,7 @@ static void Layout() {
     Place(g_ui.pattern, px, 0, std::max(10, (int)rc.right - px), rc.bottom);
 }
 
-static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1165;
+static const int kClientW = 14 + kLeftW + 14 + 720, kClientH = 1095;
 
 static void ResizeForDpi() {
     RECT r{0, 0, S(kClientW), S(kClientH)};
@@ -2862,10 +2866,10 @@ static void CreateControls() {
     g_ui.lblCtCancel = Mk(L"STATIC", L"", 0, 0);
     g_ui.chkSuspend = Mk(L"BUTTON", L"Pause for fullscreen games/video", CB, IDC_SUSPEND);
     g_ui.chkAutostart = Mk(L"BUTTON", L"Start with Windows", CB, IDC_AUTOSTART);
-    g_ui.lblHotToggle = Mk(L"STATIC", L"Effect shortcut", 0, 0);
+    g_ui.lblHotToggle = Mk(L"STATIC", L"Effect key", 0, 0);
     g_ui.cmbHotToggle = Mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_HOTKEY_TOGGLE);
     for (const auto& h : kToggleHotkeys) SendMessageW(g_ui.cmbHotToggle, CB_ADDSTRING, 0, (LPARAM)h.label);
-    g_ui.lblHotSettings = Mk(L"STATIC", L"Settings shortcut", 0, 0);
+    g_ui.lblHotSettings = Mk(L"STATIC", L"Settings key", 0, 0);
     g_ui.cmbHotSettings = Mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, IDC_HOTKEY_SETTINGS);
     for (const auto& h : kSettingsHotkeys) SendMessageW(g_ui.cmbHotSettings, CB_ADDSTRING, 0, (LPARAM)h.label);
     g_ui.lblHotkeyNote = Mk(L"STATIC", L"", 0, 0);

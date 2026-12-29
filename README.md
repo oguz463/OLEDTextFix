@@ -305,7 +305,7 @@ format (scRGB) instead of 8-bit.
 - `Ctrl+Alt+C`: open Settings.
 - Tray icon: click for Settings; right-click lists the presets.
 
-Both shortcuts can be changed or disabled in Settings (**Effect shortcut** / **Settings shortcut**) or
+Both shortcuts can be changed or disabled in Settings (**Effect key** / **Settings key**) or
 in `OLEDTextFix.ini` (`[General]`, keys `HotkeyToggle` and `HotkeySettings`). Values are
 `Ctrl+Alt+F`, `Ctrl+Alt+Shift+F`, `Ctrl+Shift+F` for the effect, `Ctrl+Alt+C`, `Ctrl+Alt+K`,
 `Ctrl+Alt+Shift+K`, `Ctrl+Shift+C` for Settings, or `None` to disable.
