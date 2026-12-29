@@ -1,0 +1,26 @@
+name: shader-check
+on:
+  push:
+    branches: [ci/fxc-check]
+permissions:
+  contents: read
+jobs:
+  fxc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $src = Get-Content -Raw src/main.cpp
+          $m = [regex]::Match($src, '(?s)kShader\[\] = R"HLSL\((.*?)\)HLSL";')
+          if (-not $m.Success) { throw 'kShader not found' }
+          Set-Content -Path shader.hlsl -Value $m.Groups[1].Value
+          $fxc = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          $names = [regex]::Matches($m.Groups[1].Value, '\b(PS\w+|VSMain)\s*\(') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          $bad = 0
+          foreach ($n in $names) {
+            $t = if ($n -like 'VS*') { 'vs_5_0' } else { 'ps_5_0' }
+            & $fxc /nologo /O3 /T $t /E $n /Fo "$n.cso" shader.hlsl
+            if ($LASTEXITCODE -ne 0) { $bad++ }
+          }
+          if ($bad) { throw "$bad shader(s) failed" }
