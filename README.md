@@ -302,7 +302,8 @@ format (scRGB) instead of 8-bit.
 
 ## Automatic optimisations
 
-These are on by default (since 1.3.0). Each can be switched off in `OLEDTextFix.ini` if something looks wrong:
+These are on by default (since 1.3.0). If something looks wrong, switch one off with its checkbox at the bottom of the
+Settings window (**Auto ClearType**, **Partial redraw**, **Less ghosting**) or in `OLEDTextFix.ini`:
 
 | INI key (set to 0 to switch off) | What it does |
 |---|---|

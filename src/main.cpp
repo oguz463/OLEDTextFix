@@ -2812,7 +2812,7 @@ static void HandleTrayCommand(UINT id) {
 enum {
     IDC_ENABLED = 1001, IDC_COMPARE, IDC_LINEAR, IDC_CLEARTYPE, IDC_SUSPEND, IDC_AUTOSTART,
     IDC_MONITOR, IDC_PRESET, IDC_DELETE, IDC_NAME, IDC_SAVEAS, IDC_KERNEL,
-    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL,
+    IDC_SAVE, IDC_DEFAULTS, IDC_CLOSE, IDC_GPU, IDC_FPSCAP, IDC_OPAQUE, IDC_MOTION, IDC_HDR, IDC_CTCANCEL, IDC_AUTOCT, IDC_PARTIALDRAW, IDC_LIVE,
     IDC_HOTKEY_TOGGLE, IDC_HOTKEY_SETTINGS, IDC_SLIDER0 = 1100,
 };
 
@@ -2825,7 +2825,7 @@ struct SettingsUI {
     HWND lblHotToggle, cmbHotToggle, lblHotSettings, cmbHotSettings, lblHotkeyNote;
     HWND hdrPreset, cmbPreset, btnDelete, edtName, btnSaveAs;
     HWND hdrSub, lblSl[kSliders], sl[kSliders], val[kSliders], lblKernel, cmbKernel;
-    HWND hdrPerf, lblGpu, cmbGpu, lblFps, cmbFps, chkOpaque, chkMotion, chkHdr;
+    HWND hdrPerf, lblGpu, cmbGpu, lblFps, cmbFps, chkOpaque, chkMotion, chkHdr, chkAutoCt, chkPartial, chkLive;
     HWND btnSave, btnDefaults, btnClose, lblStatus;
     std::vector<GpuInfo> gpus;
     HFONT font = nullptr, fontBold = nullptr;
@@ -2954,6 +2954,10 @@ static void SyncControls() {
     chk(g_ui.chkMotion, c.motionBypass);
     chk(g_ui.chkOpaque, c.overlayAlpha >= 255);
     chk(g_ui.chkHdr, c.hdr);
+    chk(g_ui.chkAutoCt, c.perPixelCT);
+    chk(g_ui.chkPartial, c.partialPresent);
+    chk(g_ui.chkLive, c.transparentUnchanged);
+    EnableWindow(g_ui.chkAutoCt, !c.woled);  // QD-OLED layouts only
     chk(g_ui.chkCtCancel, c.ctCancel);
     FillPresetCombo();
     UpdateClearTypeLabel();
@@ -3028,13 +3032,13 @@ static void Layout() {
         Place(g_ui.lblHotkeyNote, x, y, w, S(18)); y += S(20);
     }
     Place(g_ui.lblMon, x, y + S(4), S(kLabelW), S(20));
-    Place(g_ui.cmbMon, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(300)); y += S(36);
+    Place(g_ui.cmbMon, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(300)); y += S(32);
 
     Place(g_ui.hdrPreset, x, y, w, S(20)); y += S(24);
     Place(g_ui.cmbPreset, x, y, w - S(78), S(400));
     Place(g_ui.btnDelete, x + w - S(72), y - S(1), S(72), S(26)); y += S(32);
     Place(g_ui.edtName, x, y, w - S(178), S(24));
-    Place(g_ui.btnSaveAs, x + w - S(172), y - S(1), S(172), S(26)); y += S(38);
+    Place(g_ui.btnSaveAs, x + w - S(172), y - S(1), S(172), S(26)); y += S(34);
 
     Place(g_ui.hdrSub, x, y, w, S(20)); y += S(24);
     for (int i = 0; i < kSliders; i++) {
@@ -3046,7 +3050,7 @@ static void Layout() {
         y += S(30);
     }
     Place(g_ui.lblKernel, x, y + S(4), S(kLabelW), S(20));
-    Place(g_ui.cmbKernel, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(40);
+    Place(g_ui.cmbKernel, x + S(kLabelW + 4), y, w - S(kLabelW + 4), S(200)); y += S(34);
 
     Place(g_ui.hdrPerf, x, y, w, S(20)); y += S(24);
     Place(g_ui.lblGpu, x, y + S(4), S(kLabelW), S(20));
@@ -3058,7 +3062,10 @@ static void Layout() {
         SendMessageW(cb, CB_SETDROPPEDWIDTH, S(520), 0);
     Place(g_ui.chkMotion, x, y, w, rh); y += rh;
     Place(g_ui.chkOpaque, x, y, w, rh); y += rh;
-    Place(g_ui.chkHdr, x, y, w, rh); y += rh + S(10);
+    Place(g_ui.chkHdr, x, y, w, rh); y += rh;
+    Place(g_ui.chkAutoCt, x, y, S(196), rh);
+    Place(g_ui.chkPartial, x + S(200), y, S(130), rh);
+    Place(g_ui.chkLive, x + S(334), y, w - S(334), rh); y += rh + S(4);
 
     Place(g_ui.btnSave, x, y, S(110), S(28));
     Place(g_ui.btnDefaults, x + S(118), y, S(150), S(28));
@@ -3136,6 +3143,9 @@ static void CreateControls() {
     g_ui.chkMotion = Mk(L"BUTTON", L"Show moving regions without latency (recommended)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_MOTION);
     g_ui.chkOpaque = Mk(L"BUTTON", L"Fully opaque overlay (sharper, recommended)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OPAQUE);
     g_ui.chkHdr = Mk(L"BUTTON", L"Experimental: process HDR desktops (restarts capture)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_HDR);
+    g_ui.chkAutoCt = Mk(L"BUTTON", L"Auto ClearType (QD-OLED)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOCT);
+    g_ui.chkPartial = Mk(L"BUTTON", L"Partial redraw", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_PARTIALDRAW);
+    g_ui.chkLive = Mk(L"BUTTON", L"Less ghosting", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_LIVE);
 
     g_ui.btnSave = Mk(L"BUTTON", L"Save", BS_PUSHBUTTON | WS_TABSTOP, IDC_SAVE);
     g_ui.btnDefaults = Mk(L"BUTTON", L"Restore defaults", BS_PUSHBUTTON | WS_TABSTOP, IDC_DEFAULTS);
@@ -3344,6 +3354,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     break;
                 case IDC_MOTION: EditCfg([&](Config& c) { c.motionBypass = checked(g_ui.chkMotion); }); Changed(); break;
                 case IDC_HDR: EditCfg([&](Config& c) { c.hdr = checked(g_ui.chkHdr); }); g_restart = true; break;
+                case IDC_AUTOCT: EditCfg([&](Config& c) { c.perPixelCT = checked(g_ui.chkAutoCt); }); Changed(); SaveConfig(); break;
+                case IDC_PARTIALDRAW: EditCfg([&](Config& c) { c.partialPresent = checked(g_ui.chkPartial); }); Changed(); SaveConfig(); break;
+                case IDC_LIVE: EditCfg([&](Config& c) { c.transparentUnchanged = checked(g_ui.chkLive); }); Changed(); SaveConfig(); break;
                 case IDC_CTCANCEL:
                     EditCfg([&](Config& c) { c.ctCancel = checked(g_ui.chkCtCancel); });
                     UpdateClearTypeLabel();
@@ -3365,6 +3378,9 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                         c.overlayAlpha = d.overlayAlpha;
                         c.motionBypass = d.motionBypass;
                         c.fpsCap = d.fpsCap;
+                        c.perPixelCT = d.perPixelCT;
+                        c.partialPresent = d.partialPresent;
+                        c.transparentUnchanged = d.transparentUnchanged;
                     });
                     SetLayeredWindowAttributes(g_overlay, 0, (BYTE)GetCfg().overlayAlpha, LWA_ALPHA);
                     ApplyPreset(std::max(0, FindPreset(Config().preset)));
