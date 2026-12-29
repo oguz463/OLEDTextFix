@@ -320,7 +320,7 @@ The ClearType detection and the idea behind `LiveUnchanged` come from
 
 - `Ctrl+Alt+F`: toggle the effect. Press this first if anything goes wrong.
 - `Ctrl+Alt+C`: open Settings.
-- Tray icon: click for Settings; right-click lists the presets.
+- Tray icon: click for Settings; right-click for presets, updates and Exit.
 
 Both shortcuts can be changed or disabled in Settings (**Effect key** / **Settings key**) or
 in `OLEDTextFix.ini` (`[General]`, keys `HotkeyToggle` and `HotkeySettings`). Values are
@@ -331,7 +331,7 @@ A `Ctrl+Alt+letter` shortcut is not registered when an installed keyboard layout
 `AltGr+letter` to type a character (for example `AltGr+C` = `ć` or `AltGr+Shift+C` = `Ć` on the
 Polish layout), so OLEDTextFix does not swallow that character. When the INI keys are missing, the
 app picks a non-conflicting default (`Ctrl+Alt+K` for Settings on Polish); the tray icon always
-opens Settings, and its menu can toggle the effect.
+opens Settings, where the effect can be turned on and off.
 
 ## Updates
 

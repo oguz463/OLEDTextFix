@@ -2735,19 +2735,6 @@ static void ShowTrayMenu() {
     Config c = GetCfg();
     LoadPresets();
     HMENU m = CreatePopupMenu();
-    wchar_t st[160];
-    swprintf(st, 160, L"Status: %ls  (v%ls)", StatusText(), WL_(APP_VERSION));
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    wchar_t en[64], se[64];
-    const HotkeyOption& th = HotkeyByConfig(c.hotkeyToggle, kToggleHotkeys);
-    const HotkeyOption& sh = HotkeyByConfig(c.hotkeySettings, kSettingsHotkeys);
-    if (g_hotToggleActive) swprintf(en, 64, L"Enabled\t%ls", th.label);
-    else wcscpy(en, L"Enabled");
-    if (g_hotSettingsActive) swprintf(se, 64, L"Settings...\t%ls", sh.label);
-    else wcscpy(se, L"Settings...");
-    AppendMenuW(m, MF_STRING | (c.enabled ? MF_CHECKED : 0), ID_ENABLE, en);
-    AppendMenuW(m, MF_STRING | MF_DEFAULT, ID_SETTINGS, se);
     HMENU pm = CreatePopupMenu();
     for (size_t i = 0; i < g_presets.size() && i < 100; i++) {
         if (i == std::size(kBuiltinPresets) && i < g_presets.size()) AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
@@ -3417,7 +3404,7 @@ static void OpenSettings() {
     GetMonitorInfoW(mon, &mi);
     // open the window on the target monitor; size is set from the DPI in WM_CREATE
     int x = mi.rcWork.left + 40, y = mi.rcWork.top + 40;
-    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
+    g_setWnd = CreateWindowExW(WS_EX_CONTROLPARENT, L"OLEDTextFixSettings", L"OLEDTextFix " WL_(APP_VERSION) L" — Settings", WS_OVERLAPPEDWINDOW, x, y, 800, 600,
                                nullptr, nullptr, g_inst, nullptr);
     if (!g_setWnd) return;
     RECT wr;
