@@ -649,12 +649,12 @@ cbuffer CB : register(b0) {
     float4 wxR, wxG, wxB;
     float4 wyR, wyG, wyB;
     int4 sz;
-    int4 tileInfo;  // x = tile size, y = scRGB, z = test mode, w = flat-area threshold (1/255 steps; < 0: raw values, > 0: linear light)
+    int4 tileInfo;  // x = cell size of motionMask, y = scRGB, z = test mode, w = flat-area threshold (1/255 steps; < 0: raw values, > 0: linear light)
     int4 base2R, base2G, base2B;
     float4 wx2R, wx2G, wx2B;
     float4 wy2R, wy2G, wy2B;
 };
-Texture2D<float> motionMask : register(t1);  // 1 = this tile is currently moving
+Texture2D<float> motionMask : register(t1);  // 1 = this cell belongs to a moving object
 Texture2D<float4> desk : register(t5);       // the captured desktop itself (tex may be the pre-pass output)
 float3 Encode(float3 l) { return l <= 0.0031308 ? l * 12.92 : 1.055 * pow(max(l, 0.0031308), 1.0 / 2.4) - 0.055; }
 
@@ -663,8 +663,35 @@ float4 VSMain(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
+// 1 = neither this 8x8 cell nor a neighbour changed since this back buffer was drawn: its pixels are still right.
+// Not bound (reads 0) when everything in the area has to be drawn.
+Texture2D<float> keepMask : register(t6);
+
+// Per-pixel mode: the pre-pass alpha holds two values, 5 bits each: x = the pixel's own ClearType score, y = is it an edge
+// of coloured text at all. ctSum has their averages per 8x8 cell (PSCtSum); not bound (reads 0) = only the own score.
+Texture2D<float2> ctSum : register(t7);
+float2 CtUnpack(float a) { float e = floor(a / 32.0); return float2(a - 32.0 * e, e) / 31.0; }
+// How much pixel p is treated as ClearType text. Same maths as ClearTypeWeights in core.h (explained and tested there).
+float CtWeight(int2 p) {
+    float2 a = CtUnpack(tex.Load(int3(p, 0)).a);
+    [branch] if (a.y <= a.x) return a.x;
+    float2 s = 0;
+    [unroll] for (int j = -1; j <= 1; j++)
+        [unroll] for (int i = -2; i <= 2; i++) s += ctSum.Load(int3(p / 8 + int2(i, j), 0));
+    return max(a.x, a.y * smoothstep(0.08, 0.16, s.x / max(s.y, 1e-4)));
+}
+float2 PSCtSum(float4 pos : SV_Position) : SV_Target {
+    int2 c = int2(pos.xy);
+    if (keepMask.Load(int3(c, 0)) > 0.5) { discard; return float2(0, 0); }
+    float2 s = 0;
+    [unroll] for (int y = 0; y < 8; y++)
+        [unroll] for (int x = 0; x < 8; x++) s += CtUnpack(tex.Load(int3(c * 8 + int2(x, y), 0)).a);
+    return s / 64.0;
+}
+
 float4 PSMain(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
+    if (keepMask.Load(int3(p / 8, 0)) > 0.5) { discard; return float4(0, 0, 0, 0); }
     if (tileInfo.z == 1 && p.x < sz.x / 3) return float4(1, 0, 1, 1);  // [Debug] OverlayTest=1: solid magenta band
     if (tileInfo.z == 2) {
         // OverlayTest=2: left third = inverted capture, right third = fixed 6 px red/blue split, independent of all
@@ -702,9 +729,9 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target {
         float3 rg = bb - a;
         if (max(rg.x, max(rg.y, rg.z)) < abs(tileInfo.w) / 255.0) return float4(0, 0, 0, 0);
     }
-    // Per-pixel mode: the pre-pass alpha says how much this pixel looks like ClearType text
+    // Per-pixel mode: blend by how much this pixel is ClearType text
     if (sz.z != 0) {
-        float ctw = tex.Load(int3(p, 0)).a;
+        float ctw = CtWeight(p);
         if (ctw > 0.0) {
             float r2 = 0, g2 = 0, b2 = 0;
             [unroll] for (int j = 0; j < 4; j++) {
@@ -758,6 +785,78 @@ float4 PSReduce8(float4 pos : SV_Position) : SV_Target {
     return float4(m, m, m, m);
 }
 
+// Per-object motion: says for each 8x8 cell whether it is unchanged (0), only recoloured, e.g. selected (1), or shows a
+// different picture, i.e. something moved (2). Same maths as ClassifyCell in core.h (explained and tested there).
+// a = (n, sum old, sum new), b = (sum old^2, sum new^2, sum old*new)
+float FitResidual(float3 a, float3 b) {
+    if (a.x < 0.5) return 0.0;
+    float vo = max(b.x - a.y * a.y / a.x, 0.0), vn = max(b.y - a.z * a.z / a.x, 0.0), c = b.z - a.y * a.z / a.x;
+    return max(vn - (vo > 1e-4 ? c * c / max(vo, 1e-4) : 0.0), 0.0);
+}
+float CellLuma(float3 c) {
+    float l = dot(c, float3(0.299, 0.587, 0.114));
+    return tileInfo.y != 0 ? sqrt(saturate(l)) : l;
+}
+struct CellOut { float4 cell : SV_Target0; float4 dirty : SV_Target1; };  // dirty adds up until the next draw
+CellOut PSClassify(float4 pos : SV_Position) {
+    CellOut res = (CellOut)0;
+    int2 base = int2(pos.xy) * 8;
+    float3 ra[8], rb[8], ca[8], cb_[8];
+    float3 A = 0, B = 0;
+    bool same = true;
+    [unroll] for (int v = 0; v < 8; v++) {
+        [unroll] for (int u = 0; u < 8; u++) {
+            int3 q = int3(base + int2(u, v), 0);
+            same = same && all(diffOld.Load(q).rgb == diffNew.Load(q).rgb);
+        }
+    }
+    [branch] if (same) return res;
+    [unroll] for (int i = 0; i < 8; i++) { ra[i] = 0; rb[i] = 0; ca[i] = 0; cb_[i] = 0; }
+    [unroll] for (int y = 0; y < 8; y++) {
+        [unroll] for (int x = 0; x < 8; x++) {
+            int2 p = base + int2(x, y);
+            float in1 = all(p <= sz.xy) ? 1.0 : 0.0;
+            float3 o = diffOld.Load(int3(p, 0)).rgb, w = diffNew.Load(int3(p, 0)).rgb;
+            float lo = CellLuma(o), lw = CellLuma(w);
+            float3 a = float3(1.0, lo, lw) * in1, b = float3(lo * lo, lw * lw, lo * lw) * in1;
+            ra[y] += a; rb[y] += b;
+            ca[x] += a; cb_[x] += b;
+            A += a; B += b;
+        }
+    }
+    if (A.x < 0.5) return res;
+    float noise = A.x * (2.0 / 255.0) * (2.0 / 255.0);
+    float vo = max(B.x - A.y * A.y / A.x, 0.0), vn = max(B.y - A.z * A.z / A.x, 0.0);
+    float best = FitResidual(A, B);
+    float3 ta = 0, tb = 0, la = 0, lb = 0;
+    [unroll] for (int k = 0; k < 7; k++) {
+        ta += ra[k]; tb += rb[k];
+        la += ca[k]; lb += cb_[k];
+        best = min(best, FitResidual(ta, tb) + FitResidual(A - ta, B - tb));
+        best = min(best, FitResidual(la, lb) + FitResidual(A - la, B - lb));
+    }
+    bool moved = (vo > 4.0 * noise && vn < 0.02 * vo) || best > max(noise, 0.10 * vn);
+    float r = (moved ? 2.0 : 1.0) / 255.0;
+    res.cell = float4(r, r, r, r);
+    res.dirty = float4(1, 1, 1, 1);
+    return res;
+}
+
+// keepMask for the next draw: the changes since the last draw (t2) and those of the draw before it (t3, the other
+// back buffer has not seen them). The filters reach at most 7 pixels, i.e. into the neighbouring cells; in per-pixel mode
+// the cells 2 to the side also count (CtWeight), and those look 3 pixels further.
+float4 PSKeep(float4 pos : SV_Position) : SV_Target {
+    int2 c = int2(pos.xy);
+    float m = 0;
+    int rx = sz.z != 0 ? 3 : 1;
+    [unroll] for (int y = -1; y <= 1; y++) {
+        [loop] for (int x = -rx; x <= rx; x++)
+            m = max(m, max(diffNew.Load(int3(c + int2(x, y), 0)).r, diffOld.Load(int3(c + int2(x, y), 0)).r));
+    }
+    float k = m > 0.0 ? 0.0 : 1.0;
+    return float4(k, k, k, k);
+}
+
 // Optional first pass (WOLED, experimental): removes the colour ClearType adds to grey/white/black text so that
 // the channel shifts of PSMain act on a (nearly) greyscale-antialiased image. A pixel is only touched when all
 // three gates agree it is ClearType text: the colour cancels along the row, the window has text-like luma
@@ -777,8 +876,8 @@ float  Ramp(float e0, float e1, float x) { return smoothstep(e0, e1, x); }
 
 // Was the centre pixel v[3] of a 7-px row (sRGB-encoded) drawn by ClearType? Each channel is normalised to its own
 // range first, so coloured text looks like white on black. From the OLEDTextFix-NoGhosting fork (Aspw-w, MIT).
-// Same maths as ClearTypeGate in core.h (tested there).
-float CtText(float3 v[7], bool bgr) {
+// Same maths as ClearTypeGate in core.h (tested there). Returns (that score, is it an edge of coloured text at all).
+float2 CtText(float3 v[7], bool bgr) {
     float3 lo = 1e9, hi = -1e9;
     float ylo = 1e9, yhi = -1e9;
     [unroll] for (int i = 0; i < 7; i++) {
@@ -791,7 +890,7 @@ float CtText(float3 v[7], bool bgr) {
     float3 rg = hi - lo;
     float3 has = rg > 0.08 ? 1.0 : 0.0;
     float nh = has.x + has.y + has.z;
-    if (nh == 0) return 0.0;
+    if (nh == 0) return float2(0, 0);
     float3 n[7];
     float3 Cm = 0;
     float A = 0;
@@ -805,7 +904,8 @@ float CtText(float3 v[7], bool bgr) {
     }
     Cm /= 7.0;
     A /= 7.0;
-    float g = (1.0 - smoothstep(0.5, 0.8, length(Cm) / (A + 1e-3))) * smoothstep(0.02, 0.06, A) * smoothstep(0.10, 0.25, yhi - ylo);
+    float edge = smoothstep(0.02, 0.06, A) * smoothstep(0.10, 0.25, yhi - ylo);
+    float g = (1.0 - smoothstep(0.5, 0.8, length(Cm) / (A + 1e-3))) * edge;
     if (g > 0.0) {
         float3 e0 = n[1], e1 = n[2], e2 = n[3], e3 = n[4], e4 = n[5];
         if (bgr) { e0 = e0.bgr; e1 = e1.bgr; e2 = e2.bgr; e3 = e3.bgr; e4 = e4.bgr; }
@@ -817,11 +917,12 @@ float CtText(float3 v[7], bool bgr) {
         }
         g *= 1.0 - smoothstep(1.0, 1.3, D2 / (D1 + 3e-3));
     }
-    return g;
+    return float2(g, edge);
 }
 
 float4 PSCancel(float4 pos : SV_Position) : SV_Target {
     int2 p = int2(pos.xy);
+    if (keepMask.Load(int3(p / 8, 0)) > 0.5) { discard; return float4(0, 0, 0, 0); }
     float3 c[7];
     float  Y[7];
     float3 Cm = 0;
@@ -861,10 +962,11 @@ float4 PSCancel(float4 pos : SV_Position) : SV_Target {
     }
     g *= ctGate.w;
     if (ctRough.w != 0) {
-        // Per-pixel mode: keep the colour, return the ClearType weight in alpha
+        // Per-pixel mode: keep the colour, return the two ClearType values in alpha (see CtUnpack)
         float3 v[7];
         [unroll] for (int m = 0; m < 7; m++) v[m] = LinToSrgb(saturate(c[m] * ctRough.z));
-        return float4(tex.Load(int3(p, 0)).rgb, CtText(v, ctMode.z != 0));
+        float2 k2 = floor(CtText(v, ctMode.z != 0) * 31.0 + 0.5);
+        return float4(tex.Load(int3(p, 0)).rgb, k2.x + 32.0 * k2.y);
     }
     // Desaturate toward the pixel's own luminance: Y is exact and the result is a convex mix of the pixel and
     // a grey of the same luminance, so it never leaves [0,1] (SDR) and never adds negative scRGB values.
@@ -979,7 +1081,13 @@ struct Renderer {
     Com<ID3D11ShaderResourceView> ctSrv;
     Com<ID3D11RenderTargetView> ctRtv;
     bool ctFailed = false;   // creating the pre-pass resources failed: stay off until the size or device changes
-    bool lastCtOn = false;   // the last drawn frame used the pre-pass (widens the cross-adapter copy margin)
+    Com<ID3D11PixelShader> psCtSum;       // per-pixel mode: ClearType score per 8x8 cell (see CtWeight); optional
+    Com<ID3D11Texture2D> ctSumTex;
+    Com<ID3D11ShaderResourceView> ctSumSrv;
+    Com<ID3D11RenderTargetView> ctSumRtv;
+    // How far from a changed pixel the last drawn frame could change: the filter samples at most ~4 px away, the pre-pass
+    // 3 px more; in per-pixel mode the cells around a pixel count too (2 cells + 3 px to the side, 1 cell up and down)
+    LONG reachX = 6, reachY = 6;
     // change detector for same-GPU capture (see PSDiff); resources are created on first use
     Com<ID3D11PixelShader> psDiff;
     Com<ID3D11Texture2D> cmpTex, cmpRt;
@@ -999,6 +1107,7 @@ struct Renderer {
     const char* lastRefine = "not checked";  // what happened to the last large update (shown in the Motion log)
     int refineTimeouts = 0;
     std::vector<unsigned char> tileChanged;
+    int dSwitched = 0;       // diagnostics: 8x8 cells whose correction was switched off or on
     int dRefined = 0;        // diagnostics: large updates narrowed down to the tiles that really changed
     int dSame = 0;           // diagnostics: desktop updates whose pixels were identical
     UINT w = 0, h = 0;
@@ -1033,12 +1142,33 @@ struct Renderer {
     int hideLogs = 0;
     bool hideLogged = false;  // the last Hide() was logged: log the matching "shown again"
     LONGLONG hiddenAt = 0;
-    // per-region motion detection: the screen is split into TILE x TILE tiles
-    static const int TILE = 64;
+    static const int TILE = 64;  // tiles of the change detector (see RectsDiffer)
     int tw = 0, th = 0;
-    std::vector<LONGLONG> tFirst, tUntil;
-    std::vector<uint16_t> tCount;
-    std::vector<uint8_t> mask, lastMask;
+    // per-object motion detection (see MotionMap): every capture is classified on the GPU; the results are read back
+    // without waiting, so they arrive a frame or so later
+    MotionMap motion;
+    Com<ID3D11PixelShader> psCells;
+    Com<ID3D11Texture2D> cellRt, cellStage[4];
+    Com<ID3D11RenderTargetView> cellRtv;
+    double cellTime[4] = {};
+    int cellHead = 0, cellCount = 0;  // ring of results in flight
+    bool cellFailed = false, cellFlush = false;
+    int cellDone = 0;        // results taken over so far
+    bool cellOk = false;     // the last one could be read (it is in `cells`)
+    bool cmpSynced = false;  // cmpTex holds the same picture as src[0]
+    bool cbReady = false;    // the constant buffer matches the current size
+    std::vector<uint8_t> cells;
+    // cells changed since the last draw [dirtyCur] and before the one before it; only usable while `dirtyOk`
+    Com<ID3D11PixelShader> psKeep;
+    Com<ID3D11BlendState> bsCells;
+    Com<ID3D11Texture2D> dirtyTex[2], keepTex;
+    Com<ID3D11RenderTargetView> dirtyRtv[2], keepRtv;
+    Com<ID3D11ShaderResourceView> dirtySrv[2], keepSrv;
+    int dirtyCur = 0;
+    bool dirtyOk[2] = {false, false};
+    CTData lastCt{};
+    bool lastPre = false;
+    double motionUpdated = 0;
     Com<ID3D11Texture2D> maskTex;
     Com<ID3D11ShaderResourceView> maskSrv;
 
@@ -1091,6 +1221,9 @@ struct Renderer {
         ctRtv.reset();
         ctSrv.reset();
         ctTex.reset();
+        ctSumRtv.reset();
+        ctSumSrv.reset();
+        ctSumTex.reset();
         ctFailed = false;
         cmpRtv.reset();
         cmpSrv.reset();
@@ -1105,6 +1238,15 @@ struct Renderer {
         cmpTex.reset();
         cmpRt.reset();
         diffFailed = false;
+        cellRtv.reset();
+        cellRt.reset();
+        for (auto& t : cellStage) t.reset();
+        cellHead = cellCount = 0;
+        cellFailed = cmpSynced = cbReady = false;
+        for (int i = 0; i < 2; i++) { dirtyRtv[i].reset(); dirtySrv[i].reset(); dirtyTex[i].reset(); dirtyOk[i] = false; }
+        keepRtv.reset();
+        keepSrv.reset();
+        keepTex.reset();
         tw = th = 0;
     }
 
@@ -1123,8 +1265,12 @@ struct Renderer {
         cb.reset();
         cbCt.reset();
         psCt.reset();
+        psCtSum.reset();
         psDiff.reset();
         psTile.reset();
+        psCells.reset();
+        psKeep.reset();
+        bsCells.reset();
         rsScissor.reset();
         qDiff.reset();
         ps.reset();
@@ -1166,6 +1312,10 @@ struct Renderer {
             ;
         else
             psCt.reset();
+        Com<ID3DBlob> csb;
+        if (!compile(kShader, sizeof(kShader) - 1, "PSCtSum", "ps_5_0", csb) ||
+            FAILED(dev->CreatePixelShader(csb->GetBufferPointer(), csb->GetBufferSize(), nullptr, psCtSum.put())))
+            psCtSum.reset();  // every pixel is judged on its own then
         Com<ID3DBlob> dfb;
         if (compile(kShader, sizeof(kShader) - 1, "PSDiff", "ps_5_0", dfb) &&
             SUCCEEDED(dev->CreatePixelShader(dfb->GetBufferPointer(), dfb->GetBufferSize(), nullptr, psDiff.put())))
@@ -1178,6 +1328,14 @@ struct Renderer {
             ;
         else
             psTile.reset();
+        Com<ID3DBlob> clb;
+        if (!compile(kShader, sizeof(kShader) - 1, "PSClassify", "ps_5_0", clb) ||
+            FAILED(dev->CreatePixelShader(clb->GetBufferPointer(), clb->GetBufferSize(), nullptr, psCells.put())))
+            psCells.reset();  // nothing is ever shown uncorrected then
+        Com<ID3DBlob> kpb;
+        if (!compile(kShader, sizeof(kShader) - 1, "PSKeep", "ps_5_0", kpb) ||
+            FAILED(dev->CreatePixelShader(kpb->GetBufferPointer(), kpb->GetBufferSize(), nullptr, psKeep.put())))
+            psCells.reset();
         return true;
     }
 
@@ -1324,7 +1482,7 @@ struct Renderer {
             d.BufferCount = 2;
             d.Scaling = DXGI_SCALING_STRETCH;
             d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;  // moving tiles are transparent
+            d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;  // moving objects are transparent
             HRESULT hr = f2->CreateSwapChainForComposition(cdev.get(), &d, nullptr, sc.put());
             if (FAILED(hr)) { Log("Swap chain error 0x%08lx", hr); return false; }
             if (capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -1383,22 +1541,18 @@ struct Renderer {
         accFull = true;
         tw = (int)(w + TILE - 1) / TILE;
         th = (int)(h + TILE - 1) / TILE;
-        tFirst.assign((size_t)tw * th, 0);
-        tUntil.assign((size_t)tw * th, 0);
-        tCount.assign((size_t)tw * th, 0);
-        mask.assign((size_t)tw * th, 0);
-        lastMask.assign((size_t)tw * th, 0);
+        motion.Resize((int)w, (int)h);
         {
             D3D11_TEXTURE2D_DESC td{};
-            td.Width = (UINT)tw;
-            td.Height = (UINT)th;
+            td.Width = (UINT)motion.W();
+            td.Height = (UINT)motion.H();
             td.MipLevels = 1;
             td.ArraySize = 1;
             td.Format = DXGI_FORMAT_R8_UNORM;
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            D3D11_SUBRESOURCE_DATA init{mask.data(), (UINT)tw, 0};
+            D3D11_SUBRESOURCE_DATA init{motion.Mask().data(), (UINT)motion.W(), 0};
             if (FAILED(dev->CreateTexture2D(&td, &init, maskTex.put()))) return false;
             if (FAILED(dev->CreateShaderResourceView(maskTex.get(), nullptr, maskSrv.put()))) return false;
         }
@@ -1725,6 +1879,202 @@ struct Renderer {
         return any != FALSE;
     }
 
+    bool EnsureCells() {
+        if (cellFailed) return false;
+        if (cellRtv) return true;
+        cellFailed = true;
+        if (!psCells || !EnsureDiff()) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)motion.W();
+        td.Height = (UINT)motion.H();
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        bool ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, cellRt.put()));
+        td.BindFlags = 0;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (auto& t : cellStage) ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, t.put()));
+        if (!ok || FAILED(dev->CreateRenderTargetView(cellRt.get(), nullptr, cellRtv.put()))) {
+            cellRtv.reset();
+            Log("Motion: could not create resources, everything stays corrected");
+            return false;
+        }
+        D3D11_BLEND_DESC bd{};
+        bd.IndependentBlendEnable = TRUE;
+        for (auto& t : bd.RenderTarget) t.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        auto& b1 = bd.RenderTarget[1];
+        b1.BlendEnable = TRUE;
+        b1.SrcBlend = b1.DestBlend = b1.SrcBlendAlpha = b1.DestBlendAlpha = D3D11_BLEND_ONE;
+        b1.BlendOp = b1.BlendOpAlpha = D3D11_BLEND_OP_MAX;
+        ok = SUCCEEDED(dev->CreateBlendState(&bd, bsCells.put()));
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.CPUAccessFlags = 0;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        auto make = [&](Com<ID3D11Texture2D>& t, Com<ID3D11RenderTargetView>& r, Com<ID3D11ShaderResourceView>& v) {
+            ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, t.put())) &&
+                 SUCCEEDED(dev->CreateRenderTargetView(t.get(), nullptr, r.put())) &&
+                 SUCCEEDED(dev->CreateShaderResourceView(t.get(), nullptr, v.put()));
+        };
+        for (int i = 0; i < 2; i++) make(dirtyTex[i], dirtyRtv[i], dirtySrv[i]);
+        make(keepTex, keepRtv, keepSrv);
+        if (!ok) {
+            cellRtv.reset();
+            Log("Motion: could not create resources, everything stays corrected");
+            return false;
+        }
+        cellFailed = false;
+        return true;
+    }
+
+    // Before the new regions are written: the view to classify them from, or null if they will not be classified.
+    // `frame` is the captured desktop itself; without it (cross-GPU, or a texture that cannot be read by shaders) the
+    // new regions must be written to cmpTex, which is brought in step with src[0] first.
+    ID3D11ShaderResourceView* BeginCells(ID3D11Texture2D* frame, Com<ID3D11ShaderResourceView>& view) {
+        if (!haveFrame || !cbReady || g_bypass || !GetCfg().motionBypass || !EnsureCells()) return nullptr;
+        if (frame) {
+            D3D11_TEXTURE2D_DESC td{};
+            frame->GetDesc(&td);
+            if ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) && SUCCEEDED(dev->CreateShaderResourceView(frame, nullptr, view.put())))
+                return view.get();
+        }
+        if (!cmpSynced) ctx->CopyResource(cmpTex.get(), src[0].get());
+        cmpSynced = true;
+        return cmpSrv.get();
+    }
+
+    static double NowMs() {
+        LARGE_INTEGER t, f;
+        QueryPerformanceCounter(&t);
+        QueryPerformanceFrequency(&f);
+        return t.QuadPart * 1000.0 / (double)f.QuadPart;
+    }
+
+    // Classifies the cells inside `rects`: `now` against src[0] (the previous picture)
+    bool QueueCells(ID3D11ShaderResourceView* now) {
+        const float zero[4] = {0, 0, 0, 0};
+        ctx->ClearRenderTargetView(cellRtv.get(), zero);
+        D3D11_VIEWPORT vp{0, 0, (float)motion.W(), (float)motion.H(), 0, 1};
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(rsScissor.get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetInputLayout(nullptr);
+        ctx->VSSetShader(vs.get(), nullptr, 0);
+        ctx->PSSetShader(psCells.get(), nullptr, 0);
+        ID3D11Buffer* b = cb.get();
+        ctx->PSSetConstantBuffers(0, 1, &b);
+        ID3D11ShaderResourceView* in[2] = {now, srv[0][0].get()};
+        ctx->PSSetShaderResources(2, 2, in);
+        ID3D11RenderTargetView* rt[2] = {cellRtv.get(), dirtyRtv[dirtyCur].get()};
+        ctx->OMSetRenderTargets(2, rt, nullptr);
+        ctx->OMSetBlendState(bsCells.get(), nullptr, 0xffffffff);
+        const LONG C = MotionMap::CELL;
+        for (const RECT& r : rects) {
+            RECT q{r.left / C, r.top / C, (r.right + C - 1) / C, (r.bottom + C - 1) / C};
+            ctx->RSSetScissorRects(1, &q);
+            ctx->Draw(3, 0);
+        }
+        ID3D11ShaderResourceView* none[2] = {};
+        ctx->PSSetShaderResources(2, 2, none);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+        ctx->RSSetState(nullptr);
+        if (cellCount == 4) PollCells();
+        if (cellCount == 4) return false;  // the GPU is far behind: leave this one out of the motion detection
+        const int k = (cellHead + cellCount) % 4;
+        ctx->CopyResource(cellStage[k].get(), cellRt.get());
+        cellFlush = true;  // submitted together with the draw, or by the loop if nothing is drawn
+        cellTime[k] = NowMs();
+        cellCount++;
+        return true;
+    }
+
+    // Takes over the results that are ready; never waits for the GPU. True if there were any.
+    bool PollCells() {
+        bool got = false;
+        const Config c = GetCfg();
+        while (cellCount) {
+            D3D11_MAPPED_SUBRESOURCE m;
+            HRESULT hr = ctx->Map(cellStage[cellHead].get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) break;
+            cellOk = SUCCEEDED(hr);
+            cellDone++;
+            if (cellOk) {
+                const size_t cw = (size_t)motion.W();
+                cells.resize(motion.Mask().size());
+                for (int y = 0; y < motion.H(); y++) memcpy(&cells[(size_t)y * cw], (const uint8_t*)m.pData + (size_t)y * m.RowPitch, cw);
+                ctx->Unmap(cellStage[cellHead].get(), 0);
+                motion.Add(cells.data(), cellTime[cellHead], c.motionFrames, c.motionWindowMs, c.motionSettleMs);
+                got = true;
+            }
+            cellHead = (cellHead + 1) % 4;
+            cellCount--;
+        }
+        return got;
+    }
+
+    // Waits for the result just queued (at most ~4 ms) and narrows `rects` to the 64x64 tiles that
+    // really changed. False if nothing changed at all; on any problem the rects are left as reported.
+    bool RefineFromCells() {
+        ctx->Flush();
+        cellFlush = false;
+        LARGE_INTEGER t0, t, f;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        const int want = cellDone + cellCount;
+        for (;;) {
+            PollCells();
+            if (cellDone == want) break;
+            QueryPerformanceCounter(&t);
+            if ((t.QuadPart - t0.QuadPart) * 1000 > f.QuadPart * 4) {
+                lastRefine = "not narrowed: GPU readback took over 4 ms";
+                refineTimeouts++;
+                return true;
+            }
+            Backoff(t.QuadPart - t0.QuadPart, f.QuadPart);
+        }
+        if (!cellOk) { lastRefine = "not narrowed: readback failed"; return true; }
+        tileChanged.assign((size_t)tw * th, 0);
+        const int k = TILE / MotionMap::CELL, cw = motion.W();
+        int n = 0;
+        for (int y = 0; y < motion.H(); y++)
+            for (int x = 0; x < cw; x++)
+                if (cells[(size_t)y * cw + x] != CELL_SAME) {
+                    unsigned char& v = tileChanged[(size_t)(y / k) * tw + x / k];
+                    n += !v;
+                    v = 1;
+                }
+        if (!n) return false;
+        std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
+        if (refined.empty()) return true;
+        if (refined.size() > 16) { lastRefine = "not narrowed: too scattered"; return true; }  // keepMask still skips the rest
+        static char buf[64];
+        snprintf(buf, sizeof buf, "narrowed to %d changed tiles", n);
+        lastRefine = buf;
+        rects.swap(refined);
+        dRefined++;
+        return true;
+    }
+
+    // Brings the mask up to date; true if an object started or stopped moving (its area is then added to `acc`)
+    bool UpdateMotion(bool enabled) {
+        const bool got = PollCells();
+        if (!enabled && motion.Active()) motion.Clear();
+        const double now = NowMs();
+        if (enabled && !got && now - motionUpdated < 8) return false;
+        motionUpdated = now;
+        int b[4];
+        if (!motion.Update(now, b)) return false;
+        const LONG C = MotionMap::CELL;
+        acc.push_back(RECT{b[0] * C, b[1] * C, std::min((LONG)w, b[2] * C), std::min((LONG)h, b[3] * C)});
+        dSwitched += motion.Switched();
+        dirtyOk[dirtyCur] = false;  // the changed part of the mask has to be drawn as well
+        return true;
+    }
+
     // Same-GPU path: copy only the changed regions of the new frame into our persistent copy of the desktop
     // (the first frame after a (re)start reports the whole screen as one region).
     // Returns false when the pixels turned out to be identical to what we already have.
@@ -1732,20 +2082,43 @@ struct Renderer {
         double area = 0;
         for (const RECT& r : rects) area += (double)(r.right - r.left) * (r.bottom - r.top);
         lastRefine = "small update, not checked";
-        // Only large updates are checked: small ones are real in practice and not worth the extra pass
-        if (haveFrame && GetCfg().skipUnchanged && area >= 0.25 * w * h && EnsureDiff()) {
-            for (const RECT& r : rects) {
-                D3D11_BOX box = BoxOf(r);
-                ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
+        Com<ID3D11ShaderResourceView> view;
+        ID3D11ShaderResourceView* classify = BeginCells(frame, view);
+        // Most updates report far more than what changed, and often nothing changed at all: the classification tells
+        // in a fraction of a millisecond. Without it (motion bypass off) the check costs several full-screen passes,
+        // so then only large updates are checked: small ones are real in practice and not worth it.
+        if (haveFrame && GetCfg().skipUnchanged && (classify || area >= 0.25 * w * h) && EnsureDiff()) {
+            const bool direct = view.get() != nullptr;  // classified from the captured desktop itself: cmpTex is not needed
+            if (!direct)
+                for (const RECT& r : rects) {
+                    D3D11_BOX box = BoxOf(r);
+                    ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
+                }
+            else
+                cmpSynced = false;
+            if (classify) {
+                if (QueueCells(classify) && !RefineFromCells()) { dSame++; return false; }
+            } else {
+                if (!RectsDiffer()) { dSame++; return false; }
+                dirtyOk[dirtyCur] = false;
             }
-            if (!RectsDiffer()) { dSame++; return false; }
             for (const RECT& r : rects) {
                 D3D11_BOX box = BoxOf(r);
-                ctx->CopySubresourceRegion(src[0].get(), 0, r.left, r.top, 0, cmpTex.get(), 0, &box);
+                ctx->CopySubresourceRegion(src[0].get(), 0, r.left, r.top, 0, direct ? frame : cmpTex.get(), 0, &box);
             }
             cur = 0;
             return true;
         }
+        if (classify && classify == cmpSrv.get()) {
+            for (const RECT& r : rects) {
+                D3D11_BOX box = BoxOf(r);
+                ctx->CopySubresourceRegion(cmpTex.get(), 0, r.left, r.top, 0, frame, 0, &box);
+            }
+        } else {
+            cmpSynced = false;
+        }
+        if (classify) QueueCells(classify);
+        else dirtyOk[dirtyCur] = false;
         for (const RECT& r : rects) {
             D3D11_BOX box = BoxOf(r);
             ctx->CopySubresourceRegion(src[0].get(), 0, r.left, r.top, 0, frame, 0, &box);
@@ -1788,6 +2161,18 @@ struct Renderer {
             std::vector<RECT> refined = RefineRects(rects, tileChanged, tw, th, TILE, (long)w, (long)h);
             if (refined.size() != rects.size() || refined.empty()) dRefined++;
             rects.swap(refined);
+        }
+        if (!rects.empty()) {
+            Com<ID3D11ShaderResourceView> none;
+            if (ID3D11ShaderResourceView* view = BeginCells(nullptr, none)) {
+                for (const RECT& r : rects) {
+                    D3D11_BOX box = BoxOf(r);
+                    ctx->UpdateSubresource(cmpTex.get(), 0, &box, shadow.data() + (size_t)r.top * pitch + (size_t)r.left * 4, (UINT)pitch, 0);
+                }
+                QueueCells(view);
+            } else {
+                cmpSynced = dirtyOk[dirtyCur] = false;
+            }
         }
         for (const RECT& r : rects) {
             D3D11_BOX box = BoxOf(r);
@@ -1866,8 +2251,109 @@ struct Renderer {
             Log("ClearType pre-pass: could not create the FP16 target, feature off");
             return false;
         }
+        td.Width = (w + 7) / 8;
+        td.Height = (h + 7) / 8;
+        td.Format = DXGI_FORMAT_R16G16_UNORM;
+        if (!psCtSum || FAILED(dev->CreateTexture2D(&td, nullptr, ctSumTex.put())) ||
+            FAILED(dev->CreateShaderResourceView(ctSumTex.get(), nullptr, ctSumSrv.put())) ||
+            FAILED(dev->CreateRenderTargetView(ctSumTex.get(), nullptr, ctSumRtv.put()))) {
+            ctSumRtv.reset();
+            ctSumSrv.reset();
+            ctSumTex.reset();
+            Log("ClearType detection: no per-cell target, every pixel is judged on its own");
+        }
         return true;
     }
+
+#ifdef OTF_VERIFY
+    // Development check (-DOTF_VERIFY): draws some frames a second time, completely and into separate targets, and
+    // logs every pixel where the partial draw left something else in the back buffer.
+    Com<ID3D11Texture2D> vTex, vCt, vSum, vStage[2];
+    Com<ID3D11RenderTargetView> vRtv[2], vCtRtv, vSumRtv;
+    Com<ID3D11ShaderResourceView> vCtSrv, vSumSrv;
+    int vCount = 0, vChecked = 0, vBad = 0;
+    void Verify(ID3D11ShaderResourceView* original, bool prePass, bool lin) {
+        if (cross || ++vCount % 7) return;
+        Com<ID3D11Texture2D> bb;
+        if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)bb.put()))) return;
+        if (!vTex) {
+            D3D11_TEXTURE2D_DESC td{};
+            bb->GetDesc(&td);
+            td.BindFlags = D3D11_BIND_RENDER_TARGET; td.MiscFlags = 0; td.Format = TypelessFor(capFmt);
+            dev->CreateTexture2D(&td, nullptr, vTex.put());
+            D3D11_RENDER_TARGET_VIEW_DESC rd{};
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            rd.Format = capFmt;
+            dev->CreateRenderTargetView(vTex.get(), &rd, vRtv[0].put());
+            rd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            dev->CreateRenderTargetView(vTex.get(), &rd, vRtv[1].put());
+            td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            for (auto& t : vStage) dev->CreateTexture2D(&td, nullptr, t.put());
+            if (ctTex) {
+                ctTex->GetDesc(&td);
+                dev->CreateTexture2D(&td, nullptr, vCt.put());
+                dev->CreateRenderTargetView(vCt.get(), nullptr, vCtRtv.put());
+                dev->CreateShaderResourceView(vCt.get(), nullptr, vCtSrv.put());
+            }
+            if (ctSumTex) {
+                ctSumTex->GetDesc(&td);
+                dev->CreateTexture2D(&td, nullptr, vSum.put());
+                dev->CreateRenderTargetView(vSum.get(), nullptr, vSumRtv.put());
+                dev->CreateShaderResourceView(vSum.get(), nullptr, vSumSrv.put());
+            }
+        }
+        ctx->CopyResource(vStage[0].get(), bb.get());
+        ID3D11ShaderResourceView *in = original, *none[2] = {};
+        if (prePass) {
+            ID3D11RenderTargetView* r = vCtRtv.get();
+            ctx->OMSetRenderTargets(1, &r, nullptr);
+            ctx->PSSetShader(psCt.get(), nullptr, 0);
+            ctx->PSSetShaderResources(0, 1, &in);
+            ctx->Draw(3, 0);
+            ctx->PSSetShaderResources(0, 1, none);
+            in = vCtSrv.get();
+            if (vSumRtv) {
+                D3D11_VIEWPORT full{0, 0, (float)w, (float)h, 0, 1}, svp{0, 0, (float)((w + 7) / 8), (float)((h + 7) / 8), 0, 1};
+                ctx->RSSetViewports(1, &svp);
+                r = vSumRtv.get();
+                ctx->OMSetRenderTargets(1, &r, nullptr);
+                ctx->PSSetShader(psCtSum.get(), nullptr, 0);
+                ctx->PSSetShaderResources(0, 1, &in);
+                ctx->Draw(3, 0);
+                ctx->RSSetViewports(1, &full);
+            }
+        }
+        ID3D11RenderTargetView* r = vRtv[lin ? 1 : 0].get();
+        ctx->OMSetRenderTargets(1, &r, nullptr);
+        ctx->PSSetShader(ps.get(), nullptr, 0);
+        ID3D11ShaderResourceView* two[2] = {in, maskSrv.get()};
+        ctx->PSSetShaderResources(0, 2, two);
+        ctx->PSSetShaderResources(5, 1, &original);
+        ID3D11ShaderResourceView* sums = vSumSrv.get();
+        ctx->PSSetShaderResources(7, 1, &sums);
+        ctx->Draw(3, 0);
+        ctx->PSSetShaderResources(0, 2, none);
+        ctx->PSSetShaderResources(5, 1, none);
+        ctx->PSSetShaderResources(7, 1, none);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->CopyResource(vStage[1].get(), vTex.get());
+        D3D11_MAPPED_SUBRESOURCE a, b;
+        if (FAILED(ctx->Map(vStage[0].get(), 0, D3D11_MAP_READ, 0, &a))) return;
+        if (SUCCEEDED(ctx->Map(vStage[1].get(), 0, D3D11_MAP_READ, 0, &b))) {
+            int bad = 0, fx = -1, fy = -1;
+            for (UINT y = 0; y < h; y++) {
+                const uint32_t *p = (const uint32_t*)((const uint8_t*)a.pData + (size_t)y * a.RowPitch), *q = (const uint32_t*)((const uint8_t*)b.pData + (size_t)y * b.RowPitch);
+                if (!memcmp(p, q, (size_t)w * 4)) continue;
+                for (UINT x = 0; x < w; x++) if (p[x] != q[x] && !bad++) { fx = (int)x; fy = (int)y; }
+            }
+            ctx->Unmap(vStage[1].get(), 0);
+            vChecked++;
+            if (bad && ++vBad <= 30) Log("VERIFY frame %d: %d pixels differ, first at %d,%d", vCount, bad, fx, fy);
+            if (vChecked % 20 == 0) Log("VERIFY %d frames compared, %d with differences", vChecked, vBad);
+        }
+        ctx->Unmap(vStage[0].get(), 0);
+    }
+#endif
 
     void Render() {
         Config c = GetCfg();
@@ -1883,7 +2369,8 @@ struct Renderer {
         bool ctOn = ctWanted && winClearType && EnsureCt();
         bool perPixel = !bypass && c.perPixelCT && !c.woled && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM && EnsureCt();
         const bool prePass = ctOn || perPixel;
-        lastCtOn = prePass;
+        reachX = perPixel ? 26 : prePass ? 10 : 6;
+        reachY = perPixel ? 15 : prePass ? 10 : 6;
         CBData d{};
         const float lumX = c.woled ? c.lumX : 0.0f, lumY = c.woled ? c.lumY : 0.0f;  // WOLED layouts only
         for (int ch = 0; ch < 3; ch++) {
@@ -1909,7 +2396,7 @@ struct Renderer {
         d.size[0] = (int)w - 1;
         d.size[1] = (int)h - 1;
         d.size[2] = perPixel ? 1 : 0;
-        d.tile[0] = TILE;
+        d.tile[0] = MotionMap::CELL;
         d.tile[2] = c.overlayTest;
         {
             Com<ID3D11RenderTargetView>* v0 = cross ? outRtv : rtv;
@@ -1919,12 +2406,12 @@ struct Renderer {
             d.size[3] = (c.transparentUnchanged && !bypass && capFmt == DXGI_FORMAT_B8G8R8A8_UNORM) ? (lin0 ? 1 : 2) : 0;
         }
         d.tile[1] = capFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1 : 0;  // scRGB: no clamping
-        ctx->UpdateSubresource(maskTex.get(), 0, nullptr, mask.data(), (UINT)tw, 0);
-        lastMask = mask;
+        ctx->UpdateSubresource(maskTex.get(), 0, nullptr, motion.Mask().data(), (UINT)motion.W(), 0);
         D3D11_MAPPED_SUBRESOURCE m;
         if (SUCCEEDED(ctx->Map(cb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             memcpy(m.pData, &d, sizeof d);
             ctx->Unmap(cb.get(), 0);
+            cbReady = true;
         }
         Com<ID3D11RenderTargetView>* views = cross ? outRtv : rtv;
         bool lin = c.linear && srv[cur][1] && views[1];
@@ -1937,16 +2424,79 @@ struct Renderer {
         ctx->VSSetShader(vs.get(), nullptr, 0);
         ID3D11ShaderResourceView* original = sv;
         const bool diagOn = GetCfg().diag != 0;
-        if (diagOn) DiagGpuBegin();  // includes the pre-pass
+        CTData t{};
         if (prePass) {
-            // pass 1: remove ClearType colour (or only mark it, in per-pixel mode); output is in the same space the main pass expects (linear when it
-            // reads the sRGB view, sRGB-encoded otherwise), so the main pass only reads ctSrv instead of the capture
-            CTData t{};
             t.gate[0] = c.ctQ0; t.gate[1] = c.ctQ1; t.gate[2] = c.ctLuma; t.gate[3] = c.ctAmount;
             t.rough[0] = c.ctRough0; t.rough[1] = c.ctRough1; t.rough[2] = 1.0f; t.rough[3] = perPixel ? 1.0f : 0.0f;
             t.mode[0] = t.mode[1] = lin ? 0 : 1;
             t.mode[2] = g_ctBGR.load() ? 1 : 0;
             t.size[0] = (int)w - 1; t.size[1] = (int)h - 1;
+        }
+        // Partial redraw: only what changed since the last two frames. Anything that could change other pixels
+        // (mask, settings, resize) forces a full frame, and so does the frame after it (two back buffers).
+        std::vector<RECT> area;
+        bool partial = false, prePartial = false;
+        std::vector<RECT> preArea;  // the pre-pass has one target only: what changed since the last draw is enough
+        if (!cross) {
+            const bool curFull = accFull || acc.empty() || memcmp(&d, &lastCb, sizeof d) != 0 || prePass != lastPre ||
+                                 (prePass && memcmp(&t, &lastCt, sizeof t) != 0);
+            std::vector<RECT> cur;
+            if (!curFull) {
+                for (RECT r : acc) {
+                    r.left = std::max(0L, r.left - reachX);
+                    r.top = std::max(0L, r.top - reachY);
+                    r.right = std::min((LONG)w, r.right + reachX);
+                    r.bottom = std::min((LONG)h, r.bottom + reachY);
+                    if (r.right > r.left && r.bottom > r.top) cur.push_back(r);
+                }
+            }
+            partial = c.partialPresent && !c.overlayTest && rsScissor && !curFull && !prevFull && !cur.empty() &&
+                      cur.size() + prevDirty.size() <= 32;
+            if (partial) {
+                area = cur;
+                area.insert(area.end(), prevDirty.begin(), prevDirty.end());
+            }
+            prePartial = c.partialPresent && !c.overlayTest && rsScissor && !curFull && !cur.empty() && cur.size() <= 32;
+            if (prePartial) preArea = cur;
+            prevFull = curFull || cur.empty();
+            prevDirty.swap(cur);
+            lastCb = d;
+            lastCt = t;
+            lastPre = prePass;
+            acc.clear();
+            accFull = false;
+        }
+        const bool keep = partial && dirtyOk[0] && dirtyOk[1];
+        if (keep) {
+            D3D11_VIEWPORT kvp{0, 0, (float)motion.W(), (float)motion.H(), 0, 1};
+            ctx->RSSetViewports(1, &kvp);
+            ID3D11RenderTargetView* krt = keepRtv.get();
+            ctx->OMSetRenderTargets(1, &krt, nullptr);
+            ID3D11ShaderResourceView* in[2] = {dirtySrv[dirtyCur].get(), dirtySrv[dirtyCur ^ 1].get()}, *none2[2] = {};
+            ctx->PSSetShaderResources(2, 2, in);
+            ctx->PSSetShader(psKeep.get(), nullptr, 0);
+            ID3D11Buffer* kb = cb.get();
+            ctx->PSSetConstantBuffers(0, 1, &kb);
+            ctx->Draw(3, 0);
+            ctx->PSSetShaderResources(2, 2, none2);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->RSSetViewports(1, &vp);
+            ID3D11ShaderResourceView* kv = keepSrv.get();
+            ctx->PSSetShaderResources(6, 1, &kv);
+        }
+        auto drawArea = [&](bool part, const std::vector<RECT>& list) {
+            if (!part) { ctx->Draw(3, 0); return; }
+            ctx->RSSetState(rsScissor.get());
+            for (const RECT& r : list) {
+                ctx->RSSetScissorRects(1, &r);
+                ctx->Draw(3, 0);
+            }
+            ctx->RSSetState(nullptr);
+        };
+        if (diagOn) DiagGpuBegin();  // includes the pre-pass
+        if (prePass) {
+            // pass 1: remove ClearType colour (or only mark it, in per-pixel mode); output is in the same space the main pass expects (linear when it
+            // reads the sRGB view, sRGB-encoded otherwise), so the main pass only reads ctSrv instead of the capture
             D3D11_MAPPED_SUBRESOURCE mc;
             if (SUCCEEDED(ctx->Map(cbCt.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
                 memcpy(mc.pData, &t, sizeof t);
@@ -1958,10 +2508,23 @@ struct Renderer {
             ID3D11Buffer* b1 = cbCt.get();
             ctx->PSSetConstantBuffers(1, 1, &b1);
             ctx->PSSetShaderResources(0, 1, &sv);
-            ctx->Draw(3, 0);
+            drawArea(prePartial, preArea);
             ID3D11ShaderResourceView* none1 = nullptr;
             ctx->PSSetShaderResources(0, 1, &none1);
             sv = ctSrv.get();
+            if (perPixel && ctSumRtv) {
+                // pass 2: the scores per cell; only cells that pass 1 may have changed
+                std::vector<RECT> cells = preArea;
+                for (RECT& r : cells) r = RECT{r.left / 8, r.top / 8, (r.right + 7) / 8, (r.bottom + 7) / 8};
+                D3D11_VIEWPORT svp{0, 0, (float)((w + 7) / 8), (float)((h + 7) / 8), 0, 1};
+                ctx->RSSetViewports(1, &svp);
+                ID3D11RenderTargetView* srt = ctSumRtv.get();
+                ctx->OMSetRenderTargets(1, &srt, nullptr);
+                ctx->PSSetShader(psCtSum.get(), nullptr, 0);
+                ctx->PSSetShaderResources(0, 1, &sv);
+                drawArea(prePartial, cells);
+                ctx->RSSetViewports(1, &vp);
+            }
         }
         ctx->OMSetRenderTargets(1, &rt, nullptr);
         ctx->PSSetShader(ps.get(), nullptr, 0);
@@ -1970,49 +2533,23 @@ struct Renderer {
         ID3D11ShaderResourceView* svs[2] = {sv, maskSrv.get()};
         ctx->PSSetShaderResources(0, 2, svs);
         ctx->PSSetShaderResources(5, 1, &original);
-        // Partial redraw: only what changed since the last two frames. Anything that could change other pixels
-        // (mask, settings, resize) forces a full frame, and so does the frame after it (two back buffers).
-        std::vector<RECT> area;
-        bool partial = false;
-        if (!cross) {
-            const bool curFull = accFull || acc.empty() || memcmp(&d, &lastCb, sizeof d) != 0;
-            std::vector<RECT> cur;
-            if (!curFull) {
-                const LONG M = prePass ? 10 : 6;
-                for (RECT r : acc) {
-                    r.left = std::max(0L, r.left - M);
-                    r.top = std::max(0L, r.top - M);
-                    r.right = std::min((LONG)w, r.right + M);
-                    r.bottom = std::min((LONG)h, r.bottom + M);
-                    if (r.right > r.left && r.bottom > r.top) cur.push_back(r);
-                }
-            }
-            partial = c.partialPresent && !c.overlayTest && rsScissor && !curFull && !prevFull && !cur.empty() &&
-                      cur.size() + prevDirty.size() <= 32;
-            if (partial) {
-                area = cur;
-                area.insert(area.end(), prevDirty.begin(), prevDirty.end());
-            }
-            prevFull = curFull || cur.empty();
-            prevDirty.swap(cur);
-            lastCb = d;
-            acc.clear();
-            accFull = false;
-        }
-        if (partial) {
-            ctx->RSSetState(rsScissor.get());
-            for (const RECT& r : area) {
-                ctx->RSSetScissorRects(1, &r);
-                ctx->Draw(3, 0);
-            }
-            ctx->RSSetState(nullptr);
-        } else {
-            ctx->Draw(3, 0);
-        }
+        ID3D11ShaderResourceView* sums = perPixel ? ctSumSrv.get() : nullptr;
+        ctx->PSSetShaderResources(7, 1, &sums);
+        drawArea(partial, area);
         ID3D11ShaderResourceView* nullSrv[2] = {};
         ctx->PSSetShaderResources(5, 1, nullSrv);
         ctx->PSSetShaderResources(0, 2, nullSrv);
+        ctx->PSSetShaderResources(6, 2, nullSrv);
         if (diagOn) DiagGpuEnd();
+#ifdef OTF_VERIFY
+        if (partial) Verify(original, prePass, lin);
+#endif
+        if (cellRtv) {
+            const float zero[4] = {0, 0, 0, 0};
+            dirtyCur ^= 1;
+            ctx->ClearRenderTargetView(dirtyRtv[dirtyCur].get(), zero);
+            dirtyOk[dirtyCur] = true;
+        }
         if (cross && !TransferToDisplay()) return;
         LARGE_INTEGER pf, p0, p1;
         QueryPerformanceFrequency(&pf);
@@ -2030,16 +2567,15 @@ struct Renderer {
     // Cross mode: move changed regions (grown by the filter reach) to the display GPU
     bool TransferToDisplay() {
         std::vector<RECT> list;
-        const LONG M = lastCtOn ? 10 : 6;  // the filter samples at most ~4 px away (+3 px for the ClearType pre-pass)
         if (accFull) {
             list.push_back(RECT{0, 0, (LONG)w, (LONG)h});
         } else {
             RECT u{(LONG)w, (LONG)h, 0, 0};
             for (RECT r : acc) {
-                r.left = std::max(0L, r.left - M);
-                r.top = std::max(0L, r.top - M);
-                r.right = std::min((LONG)w, r.right + M);
-                r.bottom = std::min((LONG)h, r.bottom + M);
+                r.left = std::max(0L, r.left - reachX);
+                r.top = std::max(0L, r.top - reachY);
+                r.right = std::min((LONG)w, r.right + reachX);
+                r.bottom = std::min((LONG)h, r.bottom + reachY);
                 if (r.right <= r.left || r.bottom <= r.top) continue;
                 list.push_back(r);
                 u.left = std::min(u.left, r.left);
@@ -2069,33 +2605,6 @@ struct Renderer {
         return true;
     }
 
-    // Mark tiles of changed regions: a tile that changes repeatedly within a short time counts as "moving"
-    void MarkTiles(LONGLONG now, LONGLONG freq, const Config& c) {
-        if (!tw) return;
-        LONGLONG win = freq * c.motionWindowMs / 1000, settle = freq * c.motionSettleMs / 1000;
-        for (const RECT& r : rects) {
-            int x0 = r.left / TILE, x1 = (r.right - 1) / TILE, y0 = r.top / TILE, y1 = (r.bottom - 1) / TILE;
-            for (int ty = std::max(0, y0); ty <= std::min(th - 1, y1); ty++)
-                for (int tx = std::max(0, x0); tx <= std::min(tw - 1, x1); tx++) {
-                    size_t i = (size_t)ty * tw + tx;
-                    if (now < tUntil[i]) { tUntil[i] = now + settle; continue; }
-                    if (now - tFirst[i] > win) { tFirst[i] = now; tCount[i] = 1; }
-                    else if (++tCount[i] >= c.motionFrames) tUntil[i] = now + settle;
-                }
-        }
-    }
-
-    // Build the mask for the current time; returns true if it changed. *count: number of moving tiles
-    bool BuildMask(LONGLONG now, bool enabled, int* count) {
-        int n = 0;
-        for (size_t i = 0; i < mask.size(); i++) {
-            mask[i] = (enabled && now < tUntil[i]) ? 255 : 0;
-            n += mask[i] != 0;
-        }
-        *count = n;
-        return mask != lastMask;
-    }
-
     bool onBattery = false;
     ULONGLONG powerCheckedAt = 0;
     bool OnBattery() {
@@ -2114,7 +2623,7 @@ struct Renderer {
         int frames = 0, dda = 0;
         bool pending = false;
         int motionTiles = 0;
-        bool mostlyMoving = false;  // most tiles are shown uncorrected because they keep changing
+        bool mostlyMoving = false;  // most cells are shown uncorrected because they keep changing
         int mostlyMovingLogs = 0;
         LONGLONG mostlyMovingSince = 0;
         LONGLONG pendingSince = 0;  // DWM present time of the oldest desktop frame not yet shown by the overlay
@@ -2163,7 +2672,7 @@ struct Renderer {
             } else if ((pending || g_forceRedraw) && haveFrame) {
                 timeout = 0;
             }
-            if (motionTiles) timeout = std::min<UINT>(timeout, 10);  // notice quickly when motion stops
+            if (motion.Active() || cellCount) timeout = std::min<UINT>(timeout, 10);  // notice quickly when motion stops
 
             DXGI_OUTDUPL_FRAME_INFO fi{};
             Com<IDXGIResource> res;
@@ -2214,15 +2723,12 @@ struct Renderer {
                         }
                         haveFrame = true;
                         if (changed) {
-                            QueryPerformanceCounter(&now);
-                            MarkTiles(now.QuadPart, freq.QuadPart, c);
                             acc.insert(acc.end(), rects.begin(), rects.end());
                             if (acc.size() > 256) { acc.clear(); accFull = true; }
-                            // Changes that only touch tiles already shown uncorrected (steady video) alter
+                            // Changes that only touch objects already shown uncorrected (steady video) alter
                             // nothing in the overlay: no need to draw. A mask change below still draws.
                             const bool hidden = c.motionBypass && !g_bypass && !c.overlayTest &&
-                                                OnlyInMovingTiles(rects, tUntil, now.QuadPart, tw, th, TILE, (long)w,
-                                                                  (long)h, lastCtOn ? 10 : 6);
+                                                motion.Covers(rects, (long)w, (long)h, reachX, reachY);
                             if (!hidden) {
                                 if (!pending && fi.LastPresentTime.QuadPart) pendingSince = fi.LastPresentTime.QuadPart;
                                 pending = true;
@@ -2236,23 +2742,22 @@ struct Renderer {
 
             if (haveFrame && tw) {
                 QueryPerformanceCounter(&now);
-                if (BuildMask(now.QuadPart, c.motionBypass && !g_bypass, &motionTiles)) {
-                    pending = true;   // a region started or stopped moving
-                    accFull = true;   // move the whole screen in cross mode
-                }
-                g_motionTiles = motionTiles;
-                // "The effect switches on and off": when nearly every tile counts as moving, the whole
+                if (UpdateMotion(c.motionBypass && !g_bypass)) pending = true;  // an object started or stopped moving
+                motionTiles = motion.Count();  // 8x8 cells
+                const int motionAll = (int)motion.Mask().size();
+                g_motionTiles = (motionTiles + 63) / 64;  // shown in the settings window in units of 64x64
+                // "The effect switches on and off": when nearly everything counts as moving, the whole
                 // screen is shown uncorrected until it settles. Log it so such reports can be told apart
                 // from the overlay being hidden.
-                bool most = motionTiles * 4 >= tw * th * 3;
+                bool most = motionTiles * 4 >= motionAll * 3;
                 if (most != mostlyMoving) {
                     mostlyMoving = most;
                     if (most) mostlyMovingSince = now.QuadPart;
                     if (mostlyMovingLogs < 200) {
                         mostlyMovingLogs++;
                         if (most)
-                            Log("Motion: %d of %d tiles are changing, shown uncorrected until still (last update: %zu rects, %s)",
-                                motionTiles, tw * th, rects.size(), cross ? "cross-GPU" : lastRefine);
+                            Log("Motion: %d of %d cells are changing, shown uncorrected until still (last update: %zu rects, %s)",
+                                motionTiles, motionAll, rects.size(), cross ? "cross-GPU" : lastRefine);
                         else
                             Log("Motion: screen still again after %.0f ms", ms(now.QuadPart - mostlyMovingSince));
                     }
@@ -2267,6 +2772,7 @@ struct Renderer {
                     LARGE_INTEGER tR0, tR1;
                     QueryPerformanceCounter(&tR0);
                     Render();
+                    cellFlush = false;
                     QueryPerformanceCounter(&tR1);
                     lastRender = now;
                     frames++;
@@ -2282,10 +2788,14 @@ struct Renderer {
                                 dBuckets[lat < 4 ? 0 : lat < 8 ? 1 : lat < 16 ? 2 : 3]++;
                             }
                         }
-                        if (rm > 8.0 && dSlowLogs < 60) { dSlowLogs++; Log("DIAG slow render %.1f ms (present %.1f ms), %d moving tiles", rm, dLastPresentMs, motionTiles); }
+                        if (rm > 8.0 && dSlowLogs < 60) { dSlowLogs++; Log("DIAG slow render %.1f ms (present %.1f ms), %d moving cells", rm, dLastPresentMs, motionTiles); }
                     }
                     pendingSince = 0;
                 }
+            }
+            if (cellFlush && ctx) {
+                cellFlush = false;
+                ctx->Flush();
             }
 
             QueryPerformanceCounter(&now);
@@ -2298,7 +2808,7 @@ struct Renderer {
                             c.motionWindowMs, c.motionSettleMs, c.linear, c.kernel, c.ctCancel, c.preset);
                         Log("DIAG columns: dda=desktop updates/s draw=overlay frames/s acq=AcquireNextFrame ms ingest=CPU copy ms render=Render() CPU ms "
                             "present=Present() ms gpu=draw GPU ms lat=DWM present -> overlay Present returned (avg/max ms) buckets=<4/<8/<16/>=16 ms same=updates with identical pixels (skipped) "
-                            "refined=large updates narrowed to the tiles that really changed");
+                            "refined=large updates narrowed to the tiles that really changed switched=8x8 cells whose correction went off or on");
                     }
                     if (++dOvTick % 10 == 1) {  // overlay window state: is it visible, cloaked by DWM, on the right display?
                         DWORD cloaked = 0;
@@ -2318,15 +2828,15 @@ struct Renderer {
                             c.off[0][0], c.off[0][1], c.off[1][0], c.off[1][1], c.off[2][0], c.off[2][1], c.cleartype, c.ctCancel);
                     }
                     if (dda || frames) {
-                        Log("DIAG dda=%d draw=%d moveTiles<=%d rects<=%d area=%.0f/%.0f px acq=%.2f/%.2f ingest=%.2f/%.2f render=%.2f/%.2f "
-                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d refined=%d",
+                        Log("DIAG dda=%d draw=%d moveCells<=%d rects<=%d area=%.0f/%.0f px acq=%.2f/%.2f ingest=%.2f/%.2f render=%.2f/%.2f "
+                            "present=%.2f/%.2f gpu=%.2f/%.2f lat=%.2f/%.2f buckets=%d/%d/%d/%d timeouts=%d same=%d refined=%d switched=%d",
                             dda, frames, dMaxTiles, dMaxRects, dArea.avg(), dArea.mx, dAcq.avg(), dAcq.mx, dIngest.avg(), dIngest.mx,
                             dRender.avg(), dRender.mx, dPresent.avg(), dPresent.mx, dGpu.avg(), dGpu.mx, dLat.avg(), dLat.mx,
-                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dRefined);
+                            dBuckets[0], dBuckets[1], dBuckets[2], dBuckets[3], dTimeouts, dSame, dRefined, dSwitched);
                     }
                     dAcq.reset(); dIngest.reset(); dRender.reset(); dPresent.reset(); dGpu.reset(); dLat.reset(); dArea.reset();
                     dBuckets[0] = dBuckets[1] = dBuckets[2] = dBuckets[3] = 0;
-                    dMaxRects = dMaxTiles = dTimeouts = dSame = dRefined = 0;
+                    dMaxRects = dMaxTiles = dTimeouts = dSame = dRefined = dSwitched = 0;
                 }
                 g_fps = frames;
                 g_ddaFps = dda;
