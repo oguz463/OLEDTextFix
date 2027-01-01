@@ -1,5 +1,6 @@
 // Native tests for the pure logic in src/core.h. Build and run: sh tests/run.sh
 #include "../src/core.h"
+#include "ct_text.h"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -194,7 +195,7 @@ static void TestRefine() {
     CHECK(RefineRects(two, std::vector<unsigned char>(2, 1), tw, th, tile, 250, 150).size() == 2);  // bad mask: unchanged
 }
 
-static void TestMarkAndMoving() {
+static void TestMark() {
     // per-pixel ClearType detection on sRGB-encoded rows: white and coloured ClearType text, never grey text
     const float white[3] = {1, 1, 1}, blue[3] = {0.25f, 0.55f, 1.0f};
     float px[24][3], win[7][3];
@@ -214,14 +215,204 @@ static void TestMarkAndMoving() {
         CHECK(maxCt > 0.8f);
         CHECK(maxGrey == 0.0f);
     }
+}
 
-    struct R { long left, top, right, bottom; };
-    std::vector<long long> until(4 * 4, 0);
-    until[5] = until[6] = 100;  // tiles (1,1) and (2,1) of a 256x256 screen are moving
-    CHECK(OnlyInMovingTiles(std::vector<R>{{80, 80, 170, 110}}, until, 50LL, 4, 4, 64, 256, 256, 6));
-    CHECK(!OnlyInMovingTiles(std::vector<R>{{66, 80, 170, 110}}, until, 50LL, 4, 4, 64, 256, 256, 6));  // margin leaks out
-    CHECK(!OnlyInMovingTiles(std::vector<R>{{80, 80, 170, 110}}, until, 100LL, 4, 4, 64, 256, 256, 6));  // settled
-    CHECK(!OnlyInMovingTiles(std::vector<R>{}, until, 50LL, 4, 4, 64, 256, 256, 6));
+// A piece of text gets one treatment: every letter pixel of ClearType text counts as ClearType (not about half of them,
+// which left coloured fringes), and neither greyscale text right next to it nor icons are drawn into it.
+static void TestWholeText() {
+    const uint32_t bg = 0x1a1a1a;
+    auto share = [&](const CtImage& im, const std::vector<float>& wt, int x0, int y0, int x1, int y1) {
+        double sum = 0, n = 0;
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+                if (im.px[(size_t)y * im.w + x] != bg) { sum += wt[(size_t)y * im.w + x]; n++; }
+        return n ? sum / n : -1.0;
+    };
+    for (uint32_t fg : {0xE8E8E8u, 0x909090u, 0x40C060u, 0xF07070u}) {
+        CtImage im(400, 60, bg);
+        DrawTextLine(im, 10, 10, 200, fg, true);
+        DrawTextLine(im, 204, 10, 390, fg, false);  // greyscale text continues the line
+        DrawIcon(im, 300, 36, 20);
+        const std::vector<float> wt = ClearTypeWeights(im.px.data(), im.w, im.h, false);
+        const double ct = share(im, wt, 10, 10, 200, 21), grey = share(im, wt, 210, 10, 390, 21), icon = share(im, wt, 300, 36, 320, 56);
+        if (ct <= 0.95 || grey != 0 || icon >= 0.05) printf("text %06x: ClearType %.2f, grey %.2f, icon %.2f\n", (unsigned)fg, ct, grey, icon);
+        CHECK(ct > 0.95);
+        CHECK(grey == 0);
+        CHECK(icon < 0.05);
+    }
+}
+
+// ---- per-object motion (MotionMap): small synthetic screens run through the same steps as the live capture
+struct Screen {
+    static const int W = 1280, H = 720;
+    std::vector<uint32_t> px = std::vector<uint32_t>((size_t)W * H, 0x1a1a1a);
+    static uint32_t Grey(int v) { v = std::min(std::max(v, 0), 255); return (uint32_t)(v << 16 | v << 8 | v); }
+    // Text-like coverage 0..1 at a position of an endless page: 20-px lines with 11-px glyphs made of thin strokes
+    static float Ink(int x, int y) {
+        const int line = y / 20, row = y % 20, col = x / 8, in = x % 8;
+        if (y < 0 || x < 0 || row < 4 || row > 14) return 0;
+        unsigned s = (unsigned)(line * 7919 + col * 104729 + 12345);
+        s ^= s >> 7; s *= 2654435761u; s ^= s >> 13;
+        if (s % 7 == 0) return 0;  // space between words
+        const int v1 = (int)(s >> 3) % 3, v2 = 4 + (int)(s >> 6) % 3, hb = 4 + (int)(s >> 9) % 11;
+        float a = 0;
+        if (in == v1 || ((s >> 14 & 1) && in == v2)) a = 1;
+        else if (in == v1 + 1) a = 0.35f;
+        if (row == hb && in < 7) a = 1;
+        return a;
+    }
+    void Text(int x0, int y0, int w, int h, int sx, int sy, int bg, int fg) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) px[(size_t)(y0 + y) * W + x0 + x] = Grey((int)lroundf(bg + (fg - bg) * Ink(x + sx, y + sy)));
+    }
+    void Fill(int x0, int y0, int w, int h, int v) {
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) px[(size_t)(y0 + y) * W + x0 + x] = Grey(v);
+    }
+    // a ring with a bright arc that turns (loading circle)
+    void Spinner(int cx, int cy, float r, float angle) {
+        for (int y = -(int)r - 2; y <= r + 2; y++)
+            for (int x = -(int)r - 2; x <= r + 2; x++) {
+                float d = sqrtf((float)(x * x + y * y)), a = std::max(0.0f, 1 - fabsf(d - r));
+                float c = 0.5f + 0.5f * cosf(atan2f((float)y, (float)x) - angle);
+                px[(size_t)(cy + y) * W + cx + x] = Grey((int)(26 + 200 * a * c));
+            }
+    }
+};
+struct MotionSim {
+    Screen s;
+    std::vector<uint32_t> old = s.px;
+    MotionMap m;
+    double now = 0;
+    std::vector<int> flips;
+    std::vector<uint8_t> last;
+    MotionSim() { m.Resize(Screen::W, Screen::H); flips.assign(m.Mask().size(), 0); last = m.Mask(); }
+    void Start() { old = s.px; }
+    void Frame(double dt) {
+        now += dt;
+        std::vector<uint8_t> cells(m.Mask().size(), CELL_SAME);
+        for (int cy = 0; cy < m.H(); cy++)
+            for (int cx = 0; cx < m.W(); cx++)
+                cells[(size_t)cy * m.W() + cx] = ClassifyCell(&old[(size_t)cy * 8 * Screen::W + cx * 8], &s.px[(size_t)cy * 8 * Screen::W + cx * 8], Screen::W, 8, 8);
+        m.Add(cells.data(), now, 3, 120, 250);
+        m.Update(now);
+        for (size_t i = 0; i < last.size(); i++) flips[i] += last[i] != m.Mask()[i];
+        last = m.Mask();
+        old = s.px;
+    }
+    int On(int x, int y, int w, int h) const {  // suspended cells that touch this area
+        int n = 0;
+        for (int cy = y / 8; cy <= (y + h - 1) / 8; cy++)
+            for (int cx = x / 8; cx <= (x + w - 1) / 8; cx++) n += m.Mask()[(size_t)cy * m.W() + cx] != 0;
+        return n;
+    }
+    int Flips() const { int n = 0; for (int f : flips) n += f; return n; }
+};
+
+static void TestClassifyCell() {
+    Screen a, b;
+    a.Text(0, 0, 320, 200, 0, 0, 26, 200);
+    auto moved = [&](Screen& n) {
+        int mv = 0, all = 0;
+        for (int y = 0; y < 200; y += 8)
+            for (int x = 0; x < 320; x += 8) {
+                int c = ClassifyCell(&a.px[(size_t)y * Screen::W + x], &n.px[(size_t)y * Screen::W + x], Screen::W, 8, 8);
+                all += c != CELL_SAME;
+                mv += c == CELL_MOVED;
+            }
+        return all ? (float)mv / all : 0.0f;
+    };
+    CHECK(moved(a) == 0.0f);                                                            // identical
+    b.Text(0, 0, 320, 200, 0, 0, 26, 120);  CHECK(moved(b) == 0.0f);                    // text fades
+    b.Text(0, 0, 320, 200, 0, 0, 90, 200);  CHECK(moved(b) == 0.0f);                    // selection colour behind it
+    b.Text(0, 0, 320, 200, 0, 0, 200, 26);  CHECK(moved(b) == 0.0f);                    // inverted selection
+    b.Text(0, 0, 320, 200, 0, 1, 26, 200);  CHECK(moved(b) > 0.6f);                     // scrolled by one pixel
+    b.Text(0, 0, 320, 200, 0, 9, 26, 200);  CHECK(moved(b) > 0.8f);                     // scrolled further
+    b.Text(0, 0, 320, 200, 3, 0, 26, 200);  CHECK(moved(b) > 0.9f);                     // moved sideways
+}
+
+static void TestMotionObjects() {
+    {   // Two small animations far apart with still text between them (Claude while it works): nothing is ever suspended
+        MotionSim t;
+        t.s.Text(100, 100, 900, 480, 0, 0, 26, 200);
+        t.Start();
+        for (int i = 0; i < 240; i++) {
+            t.s.Spinner(60, 120, 9, i * 0.3f);
+            t.s.Spinner(1100, 620, 9, i * 0.3f);
+            t.s.Text(100, 600, 400, 20, 0, 0, 26, 110 + (int)(60 * sinf(i * 0.2f)));  // shimmering status line
+            t.Frame(1000.0 / 60);
+        }
+        CHECK(t.Flips() == 0);
+    }
+    {   // A page scrolls: it is suspended as one object, still text beside it never is, and it ends cleanly
+        MotionSim t;
+        t.s.Text(40, 40, 600, 600, 0, 0, 26, 200);
+        t.s.Text(660, 40, 400, 600, 500, 0, 26, 200);
+        t.Start();
+        for (int i = 1; i <= 120; i++) {
+            t.s.Text(40, 40, 600, 600, 0, i * 3, 26, 200);
+            t.Frame(1000.0 / 120);
+            if (i > 10) CHECK(t.On(48, 56, 576, 560) > 0.97f * 73 * 71);
+            CHECK(t.On(664, 40, 390, 600) == 0);
+        }
+        for (int i = 0; i < 60; i++) t.Frame(1000.0 / 120);
+        CHECK(t.On(0, 0, Screen::W, Screen::H) == 0);
+        int most = 0;
+        for (int f : t.flips) most = std::max(most, f);
+        CHECK(most <= 2);  // once off, once on again
+    }
+    {   // Dragging a selection over text, down and back up: the text keeps its correction all the time
+        MotionSim t;
+        t.s.Text(40, 40, 800, 400, 0, 0, 26, 200);
+        t.Start();
+        for (int i = 0; i < 360; i++) {
+            const int px = (int)(8000 + 7500 * sinf(i * 0.035f)) / 8 * 8;  // selected length in pixels along the lines
+            for (int l = 0; l < 20; l++) {
+                const int sel = std::min(std::max(px - l * 800, 0), 800);
+                if (sel) t.s.Text(40, 40 + l * 20, sel, 20, 0, l * 20, 90, 200);
+                if (sel < 800) t.s.Text(40 + sel, 40 + l * 20, 800 - sel, 20, sel, l * 20, 26, 200);
+            }
+            t.Frame(1000.0 / 120);
+        }
+        CHECK(t.Flips() == 0);
+    }
+    {   // One moving picture 12 px from still text: only the picture is suspended, steadily
+        MotionSim t;
+        t.s.Text(40, 40, 400, 400, 0, 0, 26, 200);
+        t.Start();
+        for (int i = 1; i <= 240; i++) {
+            t.s.Text(456, 200, 128, 128, i * 5, i * 2, 60, 250);
+            t.Frame(1000.0 / 60);
+            if (i > 10) CHECK(t.On(456, 200, 128, 128) > 200);
+            CHECK(t.On(40, 40, 400, 400) == 0);
+        }
+        struct R { long left, top, right, bottom; };
+        CHECK(t.m.Covers(std::vector<R>{{480, 224, 560, 300}}, Screen::W, Screen::H, 10, 10));   // nothing to draw
+        CHECK(!t.m.Covers(std::vector<R>{{460, 224, 560, 300}}, Screen::W, Screen::H, 10, 10));  // the filter reaches out
+        CHECK(!t.m.Covers(std::vector<R>{}, Screen::W, Screen::H, 10, 10));
+        int most = 0;
+        for (int f : t.flips) most = std::max(most, f);
+        CHECK(most <= 1);
+    }
+    {   // A window is dragged across the screen: suspended where it is, released where it was
+        MotionSim t;
+        for (int i = 0; i < 120; i++) {
+            t.s.Fill(0, 0, Screen::W, Screen::H, 26);
+            t.s.Text(20 + i * 5, 100, 400, 300, 0, 0, 40, 220);
+            t.Frame(1000.0 / 120);
+        }
+        CHECK(t.On(640, 120, 360, 260) > 0.9f * 45 * 33);
+        CHECK(t.On(20, 100, 200, 300) == 0);
+    }
+    {   // Blinking caret and typing: never suspended
+        MotionSim t;
+        for (int i = 0; i < 240; i++) {
+            if (i % 30 == 0) t.s.Fill(300, 300, 2, 18, i % 60 ? 26 : 220);
+            if (i % 8 == 0) t.s.Text(40, 300, 8 + i, 20, 0, 0, 26, 200);
+            t.Frame(1000.0 / 60);
+        }
+        CHECK(t.Flips() == 0);
+    }
 }
 
 int main() {
@@ -230,7 +421,10 @@ int main() {
     TestWoledNames();
     TestGate();
     TestRefine();
-    TestMarkAndMoving();
+    TestMark();
+    TestWholeText();
+    TestClassifyCell();
+    TestMotionObjects();
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

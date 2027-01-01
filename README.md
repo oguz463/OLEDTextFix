@@ -260,10 +260,11 @@ Options at the bottom of the Settings window:
   selected (experimental); capture and presentation still happen on the monitor's GPU and changed
   regions are copied through the CPU, which can add latency while scrolling.
 - **Frame cap**: limits processed frames per second while something is changing.
-- **Show moving regions without latency** (default on): 64×64 tiles that keep changing (scrolling,
+- **Show moving regions without latency** (default on): objects that keep moving (scrolling text,
   video, dragged windows) are left transparent, so the real desktop shows through with no added
-  delay; they are corrected again once still (250 ms). Tunable in the INI file with
-  `MotionFrames`, `MotionWindowMs` and `MotionSettleMs`.
+  delay; they are corrected again once still (250 ms). Only the moving object itself is handed over, in
+  8×8 cells. Selecting text, hover colours, fades, typing and small animations such as a loading circle keep
+  the correction. Tunable in the INI file with `MotionFrames`, `MotionWindowMs` and `MotionSettleMs`.
 - **Identical frames are skipped** (since 1.2.1): Windows sometimes reports the whole screen as changed
   although no pixel is different (for example after the overlay itself was presented). Such updates are
   compared on the GPU and ignored, so a still desktop costs no GPU time and is no longer treated as
@@ -307,7 +308,7 @@ Settings window (**Auto ClearType**, **Partial redraw**, **Less ghosting**) or i
 
 | INI key (set to 0 to switch off) | What it does |
 |---|---|
-| `[Filter] AutoClearType` | QD-OLED, 8-bit SDR: detects ClearType text pixel by pixel, so ClearType and grayscale text each get the right correction. The ClearType-compatible checkbox then only applies to HDR / 10-bit desktops. |
+| `[Filter] AutoClearType` | QD-OLED, 8-bit SDR: detects ClearType text and treats each piece of text as a whole, so ClearType and grayscale text each get the right correction. The ClearType-compatible checkbox then only applies to HDR / 10-bit desktops. |
 | `[Performance] PartialRedraw` | Filters only the changed regions. |
 | `[Performance] LiveUnchanged` | 8-bit SDR: pixels the correction changes by at most 2/255 show the live desktop, which reduces ghosting. |
 
@@ -416,6 +417,8 @@ pass against screenshots.
 Tests: `sh tests/run.sh` builds and runs the native tests for the pure logic in `src/core.h` (filter
 weights, version comparison, WOLED preset names, the ClearType gate) and, when `glslangValidator` is
 installed, syntax-checks the HLSL in `src/main.cpp`. They need no Windows and no GPU.
+`tests/test_shader_win.cpp` (Windows only, build command at the top of the file) runs the real shaders and compares them
+with `src/core.h`.
 
 ## License
 
